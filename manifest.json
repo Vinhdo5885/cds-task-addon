@@ -1,0 +1,54 @@
+{
+  "action": {
+    "default_icon": {
+      "128": "icons/icon128.png",
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
+    "default_title": "CDS Task"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "js": [
+        "content.js"
+      ],
+      "matches": [
+        "https://cds.hcmict.io/*"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "description": "Theo dõi task CDS, cảnh báo Telegram, tự hoàn thành theo %, editor script như Tampermonkey và đồng bộ Cloudflare Worker.",
+  "host_permissions": [
+    "https://cds.hcmict.io/*",
+    "https://api_cds.hcmict.io/*",
+    "https://id.vnpt.com.vn/*",
+    "https://api.telegram.org/*",
+    "https://*.workers.dev/*"
+  ],
+  "icons": {
+    "128": "icons/icon128.png",
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png"
+  },
+  "manifest_version": 3,
+  "name": "CDS Task — Editor Script",
+  "permissions": [
+    "storage",
+    "sidePanel",
+    "tabs",
+    "alarms",
+    "notifications",
+    "userScripts"
+  ],
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "version": "0.10.0",
+  "version_name": "0.10-test"
+}

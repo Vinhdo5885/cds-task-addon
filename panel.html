@@ -1,0 +1,38 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CDS Task</title><link rel="stylesheet" href="panel.css"></head><body>
+<header><img class="logo" src="logo.png" alt="CDS Task VDH"><div class="brand"><small>VDH / CDS HCM</small><h1>CDS Task</h1></div><span id="status"><i></i>Chưa kiểm tra</span><button id="openSettings" class="gear" title="Cấu hình" aria-label="Mở cấu hình">⚙</button></header>
+<div id="mainView">
+<nav><button data-tab="task" class="on">Task</button><button data-tab="script">Script</button><button data-tab="cloud">Cloudflare</button></nav>
+<main>
+<section id="tab-task" class="on">
+<div class="summary"><div><small>TASK ĐANG THEO DÕI</small><strong id="taskTitle">Chưa tải task</strong><span id="taskMeta">Mở CDS rồi bấm Kiểm tra task ngay</span></div><b id="taskPct">—</b><div class="progress"><i id="taskBar"></i></div></div>
+<div class="row"><button id="checkNow" class="primary">Kiểm tra task ngay</button></div>
+<label class="switch"><input id="autoNext" type="checkbox"><span></span>Tự chạy task tiếp theo trong hàng đợi khi task hiện tại hoàn thành</label>
+<p class="note">Tick task để đưa vào hàng đợi theo thứ tự tick. Chỉ task đã tick mới được tự chạy tiếp.</p>
+<div id="taskList"></div>
+<pre id="log"></pre>
+</section>
+<section id="tab-script">
+<div class="editorHead"><div><strong>user-script.js</strong><span>CDS + CAS</span></div><button id="copyScript">Copy</button></div>
+<div class="editor"><pre id="scriptLines">1</pre><textarea id="script" spellcheck="false"></textarea></div>
+<p class="note">Cần bật <b>Cho phép user script</b> trong chi tiết addon nếu trình duyệt yêu cầu.</p>
+<div class="row"><button id="saveScript" class="primary">Lưu + bật script</button><button id="disableScript">Tắt script</button><button id="resetScript">Khôi phục gốc</button></div>
+</section>
+<section id="tab-cloud">
+<div class="summary"><div><small>CLOUDFLARE WORKER</small><strong>Chạy 24/7</strong><span id="cloudMeta">Chưa đồng bộ cấu hình</span></div><b>☁</b></div>
+<div class="row"><button id="syncCloud" class="primary">Đồng bộ lên Cloudflare</button><button id="testCloud">Kiểm tra Worker</button></div>
+<p class="note">Bấm icon bánh răng để cấu hình tài khoản CDS, Telegram và Worker.</p>
+</section>
+</main></div>
+<div id="settingsView" hidden>
+<div class="settingsHead"><button id="closeSettings" aria-label="Quay lại">←</button><div><small>CẤU HÌNH</small><h2>CDS Task</h2></div></div>
+<div class="card"><h2>Tự động hoàn thành</h2>
+<label class="switch"><input id="autoDone" type="checkbox"><span></span>Tự ghi nội dung + báo hoàn thành</label>
+<label class="switch"><input id="closeOnEndDate" type="checkbox" checked><span></span>Mặc định đóng vào ngày kết thúc của task</label>
+<div class="grid"><label>Ngưỡng % đóng task<input id="percent" type="number" min="1" max="100" value="99"></label><label>Giờ đóng<input id="closeTime" type="time" value="17:00"></label></div>
+<label>Nội dung đã thực hiện<textarea id="content" placeholder="Nội dung dùng khi tự đóng task"></textarea></label></div>
+<div class="card"><h2>Tài khoản CDS</h2><label>Email đăng nhập VNPT<input id="cdsUsername" type="email" autocomplete="username" placeholder="ten@vnpt.vn"></label><label>Mật khẩu VNPT<input id="cdsPassword" type="password" autocomplete="current-password"></label><label>CDS User ID<input id="cdsUserId" inputmode="numeric"></label></div>
+<div class="card"><h2>Telegram</h2><label>Bot token<input id="tgToken" type="password" autocomplete="off"></label><label>Chat ID<input id="tgChat" inputmode="numeric"></label></div>
+<div class="card"><h2>Cloudflare Worker</h2><label>Worker URL<input id="workerUrl" placeholder="https://cds-task.xxx.workers.dev"></label><label>Sync key<input id="syncKey" type="password" autocomplete="off"></label></div>
+<div class="row sticky"><button id="saveSettings" class="primary">Lưu cấu hình</button><button id="saveSync">Lưu + đồng bộ Cloudflare</button></div>
+</div>
+<script src="panel.js"></script></body></html>

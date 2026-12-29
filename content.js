@@ -1,0 +1,1 @@
+(() => { const c=document.cookie.split('; ').find(x=>x.startsWith('VNPT-Token=')); if(!c)return; try{const v=JSON.parse(decodeURIComponent(c.slice(11))); if(v&&v.token) chrome.runtime.sendMessage({type:'CDS_SESSION',token:v.token,userId:v.user&&v.user.usid});}catch{} })();
