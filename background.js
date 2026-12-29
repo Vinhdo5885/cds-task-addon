@@ -583,7 +583,7 @@ async function pushSessionToWorker(session, options = {}) {
   const stored = await chrome.storage.local.get(['settings', 'lastPushedToken']);
   const settings = stored.settings || {};
   if (!settings.workerUrl || !settings.syncKey) {
-    return { ok: false, skipped: true, error: 'Chưa cấu hình Worker URL / Sync key' };
+    return { ok: false, skipped: true, error: 'Chưa cấu hình Vercel URL / Sync key' };
   }
   if (!force && settings.autoSyncToken === false) {
     return { ok: false, skipped: true };

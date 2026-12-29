@@ -58,11 +58,13 @@ function updateHealthBar() {
   setPill($('pillCds'), hasCdsSession ? 'ok' : 'warn', hasCdsSession ? 'CDS: Sẵn sàng' : 'CDS: Chưa đăng nhập');
 
   if (!s.workerUrl || !s.syncKey) {
-    setPill($('pillWorker'), 'muted', 'Worker: Chưa nối');
+    setPill($('pillWorker'), 'muted', 'Vercel: Chưa nối');
+  } else if (s.workerUrl.includes('.workers.dev')) {
+    setPill($('pillWorker'), 'warn', 'Vercel: URL cũ (CF)');
   } else if (dirtyCloud) {
-    setPill($('pillWorker'), 'warn', 'Worker: Chưa đồng bộ');
+    setPill($('pillWorker'), 'warn', 'Vercel: Chưa đồng bộ');
   } else {
-    setPill($('pillWorker'), 'ok', lastWorkerStatus ? 'Worker: Online' : 'Worker: Đã đồng bộ');
+    setPill($('pillWorker'), 'ok', lastWorkerStatus ? 'Vercel: Online' : 'Vercel: Đã đồng bộ');
   }
 
   const tgReady = Boolean((s.tgToken && s.tgChat) || lastWorkerStatus?.hasTelegram);
@@ -89,7 +91,7 @@ function updateModeBadge() {
   if (!badge) return;
   badge.textContent =
     s.runMode === 'worker' && s.workerUrl
-      ? 'CHẾ ĐỘ WORKER 24/7 (LOCAL CHỈ ĐỌC)'
+      ? 'CHẾ ĐỘ VERCEL 24/7 (LOCAL CHỈ ĐỌC)'
       : 'CHẾ ĐỘ LOCAL TRÌNH DUYỆT';
 }
 
@@ -132,7 +134,6 @@ function settings() {
     cdsApiKey: $('cdsApiKey').value.trim(),
     workerUrl: $('workerUrl').value.trim().replace(/\/+$/, ''),
     syncKey: $('syncKey').value.trim(),
-    cdsApiBase: $('cdsApiBase').value.trim().replace(/\/+$/, ''),
   };
 }
 
@@ -417,7 +418,7 @@ async function syncToCloud(options = {}) {
   const { includeWebhookSecret = false } = options;
   const v = await saveLocalSettings(false);
   if (!v.workerUrl) {
-    showToast('Chưa nhập Worker URL trong Cấu hình.', 'err');
+    showToast('Chưa nhập Vercel Server URL trong Cấu hình.', 'err');
     return false;
   }
   if (!v.syncKey) {
@@ -434,7 +435,6 @@ async function syncToCloud(options = {}) {
       autoNext: v.autoNext,
       autoStartNew: v.autoStartNew,
       notifyNewTasks: v.notifyNewTasks,
-      cdsApiBase: v.cdsApiBase,
       queue: v.queue,
       taskNotes: v.taskNotes,
       percent: v.percent,
@@ -492,11 +492,11 @@ async function syncToCloud(options = {}) {
     setDirty(false);
     const sessionNote = parsed?.sessionSaved ? ' (kèm phiên CDS)' : '';
     $('cloudMeta').textContent = `Đã đồng bộ lúc ${nowText}${sessionNote}`;
-    log(`Đã đồng bộ lên Cloudflare thành công${sessionNote}.`, 'ok');
+    log(`Đã đồng bộ lên Vercel thành công${sessionNote}.`, 'ok');
     return true;
   } catch (e) {
     log('Lỗi đồng bộ: ' + e.message, 'err');
-    $('cloudMeta').textContent = 'Không kết nối được Worker';
+    $('cloudMeta').textContent = 'Không kết nối được Vercel Server';
     return false;
   }
 }
@@ -507,18 +507,19 @@ function renderCloudStatus(status) {
   const details = $('cloudDetails');
   if (!details) return;
   const rows = [
-    ['Phiên bản Worker', status.version || '—'],
+    ['Phiên bản Server', status.version || '—'],
+    ['Lưu trữ Blob', status.blobConfigured ? 'Private Blob ✅' : 'Chưa gắn Blob ⚠'],
+    ['Nhịp quét tự động', status.scheduleCadence ? `${status.scheduleCadence}/lần (Vercel)` : '—'],
     ['Phiên CDS (Token)', status.hasToken ? 'Đã có ✅' : 'Chưa có ⚠'],
     ['CDS User ID', status.hasUserId ? 'Đã có ✅' : 'Chưa có ⚠'],
     ['Tài khoản CAS', status.hasCredentials ? 'Đã cấu hình ✅' : 'Thiếu ⚠'],
     ['Telegram Bot/Chat', status.hasTelegram ? 'Đã cấu hình ✅' : 'Thiếu ⚠'],
     ['Webhook secret', status.hasWebhookSecret ? 'Đã bảo vệ ✅' : 'Chưa bật'],
-    ['Relay API CDS', status.usingRelay ? 'Đang dùng Vercel Relay ✅' : 'Trực tiếp api_cds'],
     ['Trạng thái đăng nhập', status.loginStage || 'idle'],
     ['Tự đóng task', status.autoDone ? (status.closeOnEndDate ? 'Bật (chờ hạn)' : 'Bật (đóng ngay)') : 'Tắt'],
     ['Hàng đợi', `${status.queueCount ?? 0} task`],
     [
-      'Cron gần nhất',
+      'Quét gần nhất',
       status.lastCheck?.at
         ? `${new Date(status.lastCheck.at).toLocaleString('vi-VN')} (${status.lastCheck.count} task)`
         : 'Chưa ghi nhận',
@@ -533,7 +534,7 @@ function renderCloudStatus(status) {
 async function testWorker(silent = false) {
   const v = await saveLocalSettings(false);
   if (!v.workerUrl) {
-    if (!silent) showToast('Chưa nhập Worker URL trong Cấu hình.', 'err');
+    if (!silent) showToast('Chưa nhập Vercel Server URL trong Cấu hình.', 'err');
     return;
   }
   const btn = $('testCloud');
@@ -542,12 +543,12 @@ async function testWorker(silent = false) {
     const r = await fetch(`${v.workerUrl}/health`);
     const text = await r.text();
     if (!r.ok) {
-      if (!silent) log(`Worker HTTP ${r.status}: ${text.slice(0, 120)}`, 'err');
-      $('cloudMeta').textContent = `Worker lỗi HTTP ${r.status}`;
+      if (!silent) log(`Vercel Server HTTP ${r.status}: ${text.slice(0, 120)}`, 'err');
+      $('cloudMeta').textContent = `Server lỗi HTTP ${r.status}`;
       return;
     }
     const health = JSON.parse(text);
-    $('cloudMeta').textContent = `Worker online (${health.version || '?'})`;
+    $('cloudMeta').textContent = `Vercel online (${health.version || '?'})`;
 
     if (v.syncKey) {
       const sr = await fetch(`${v.workerUrl}/admin/status`, {
@@ -558,7 +559,7 @@ async function testWorker(silent = false) {
         renderCloudStatus(status);
         if (!silent) {
           log(status, null);
-          showToast(`Worker online (${status.version}), ${status.hasToken ? 'đã có phiên CDS' : 'chưa có phiên CDS'}.`, 'ok');
+          showToast(`Vercel online (${status.version}), ${status.hasToken ? 'đã có phiên CDS' : 'chưa có phiên CDS'}.`, 'ok');
         }
         return;
       }
@@ -571,10 +572,49 @@ async function testWorker(silent = false) {
 
     if (!silent) log(health, 'ok');
   } catch (e) {
-    $('cloudMeta').textContent = 'Không kết nối được Worker';
-    if (!silent) log('Lỗi Worker: ' + e.message, 'err');
+    $('cloudMeta').textContent = 'Không kết nối được Vercel Server';
+    if (!silent) log('Lỗi Vercel Server: ' + e.message, 'err');
   } finally {
     if (!silent) btn.disabled = false;
+  }
+}
+
+async function runServerCheckNow() {
+  const v = await saveLocalSettings(false);
+  if (!v.workerUrl || !v.syncKey) {
+    showToast('Chưa cấu hình Vercel Server URL hoặc Sync key.', 'err');
+    return;
+  }
+  const btn = $('runServerCheck');
+  btn.disabled = true;
+  try {
+    const r = await fetch(`${v.workerUrl}/admin/check`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + v.syncKey },
+    });
+    const text = await r.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    if (!r.ok || (data && data.ok === false)) {
+      const msg = data?.error || `HTTP ${r.status}: ${text.slice(0, 120)}`;
+      log('Quét thử trên Vercel lỗi: ' + msg, 'err');
+      return;
+    }
+    const warnNote = data?.errors?.length ? ` · cảnh báo: ${data.errors.join('; ')}` : '';
+    log(data, null);
+    showToast(
+      `Vercel đã quét ${data?.count ?? 0} task thành công${warnNote}.`,
+      data?.errors?.length ? 'err' : 'ok'
+    );
+    await testWorker(true);
+  } catch (e) {
+    log('Lỗi gọi /admin/check: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -604,14 +644,15 @@ async function load() {
   $('cdsApiKey').value = v.cdsApiKey || '';
   $('workerUrl').value = v.workerUrl || '';
   $('syncKey').value = v.syncKey || '';
-  $('cdsApiBase').value = v.cdsApiBase || '';
   if (s.lastCloudSyncAt) {
     $('cloudMeta').textContent = 'Đồng bộ gần nhất: ' + new Date(s.lastCloudSyncAt).toLocaleString('vi-VN');
   }
   updateModeBadge();
   await getCurrentSession();
   updateHealthBar();
-  if (v.workerUrl && v.syncKey) {
+  if (v.workerUrl && v.workerUrl.includes('.workers.dev')) {
+    showToast('Phát hiện URL Cloudflare Worker cũ. Vui lòng đổi sang URL Vercel mới trong Cấu hình ⚙.', 'err');
+  } else if (v.workerUrl && v.syncKey) {
     testWorker(true).catch(() => {});
   }
 }
@@ -782,13 +823,15 @@ $('quickSync').onclick = async () => {
 
 $('testCloud').onclick = () => testWorker(false);
 
+$('runServerCheck').onclick = () => runServerCheckNow();
+
 $('pushSession').onclick = async () => {
   const btn = $('pushSession');
   btn.disabled = true;
   try {
     const res = await chrome.runtime.sendMessage({ type: 'PUSH_SESSION_NOW' });
     if (res?.ok) {
-      showToast('Đã đẩy phiên CDS hiện tại lên Worker.', 'ok');
+      showToast('Đã đẩy phiên CDS hiện tại lên Vercel.', 'ok');
     } else {
       showToast(res?.error || 'Không đẩy được phiên CDS.', 'err');
     }
@@ -806,7 +849,7 @@ $('setWebhook').onclick = async () => {
     return;
   }
   if (!v.workerUrl) {
-    showToast('Chưa nhập Worker URL trong Cấu hình.', 'err');
+    showToast('Chưa nhập Vercel Server URL trong Cấu hình.', 'err');
     return;
   }
   const btn = $('setWebhook');
@@ -825,7 +868,7 @@ $('setWebhook').onclick = async () => {
     });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.ok) {
-      log('Đã đặt webhook Telegram (kèm secret_token) về Worker thành công.', 'ok');
+      log('Đã đặt webhook Telegram (kèm secret_token) về Vercel thành công.', 'ok');
     } else {
       log('Đặt webhook Telegram lỗi: ' + (j.description || 'HTTP ' + r.status), 'err');
     }

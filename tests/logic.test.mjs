@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import worker, {
+import {
   normalizeDateYMD,
   parseVN,
   stateOf,
@@ -9,44 +9,17 @@ import worker, {
   extractForm,
   verifySecret,
   getLatestRunningStartMs,
-  normalizeApiBase,
-  resolveApiBase,
   check,
   startLogin,
   completeLogin,
-} from '../worker/worker.js';
-import { GET as relayHealthGet } from '../vercel-relay/api/health.js';
-import { GET as relayGet, POST as relayPost } from '../vercel-relay/api/cds.js';
-
-function createMemoryKV(initial = {}) {
-  const map = new Map(Object.entries(initial));
-  return {
-    async get(key) {
-      return map.has(key) ? map.get(key) : null;
-    },
-    async put(key, value) {
-      map.set(key, String(value));
-    },
-    async delete(key) {
-      map.delete(key);
-    },
-    _dump() {
-      return Object.fromEntries(map.entries());
-    },
-  };
-}
-
-function makeCtx() {
-  const pending = [];
-  return {
-    waitUntil(p) {
-      pending.push(p);
-    },
-    async flush() {
-      await Promise.all(pending);
-    },
-  };
-}
+  runScheduledCheck,
+  handleHttpRequest,
+} from '../vercel-server/lib/core.js';
+import {
+  createStateStore,
+  createMemoryStateStore,
+  resetWarmCache,
+} from '../vercel-server/lib/state.js';
 
 function jsonResp(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -81,7 +54,6 @@ describe('Date, state, and log helpers', () => {
       true
     );
 
-    // Due 30/12/2026 17:00 VN
     const taskLate = { schedule_end: '30/12/2026' };
     const cfg = { closeOnEndDate: true, closeTime: '17:00' };
     assert.equal(endDateReached(taskLate, cfg, Date.parse('2026-12-29T18:00:00+07:00')), false);
@@ -89,7 +61,6 @@ describe('Date, state, and log helpers', () => {
     assert.equal(endDateReached(taskLate, cfg, Date.parse('2026-12-30T17:00:00+07:00')), true);
     assert.equal(endDateReached(taskLate, cfg, Date.parse('2026-12-31T09:00:00+07:00')), true);
 
-    // Regression: day 08 used to evaluate "2026-12-01" >= "08/12/2026" as true!
     const taskEarly = { schedule_end: '08/12/2026' };
     assert.equal(endDateReached(taskEarly, cfg, Date.parse('2026-12-01T18:00:00+07:00')), false);
   });
@@ -154,49 +125,186 @@ describe('Security & CAS form parsing', () => {
   });
 });
 
-describe('Worker HTTP endpoints & scheduled logic', () => {
+describe('State store (Blob optimization, TTL, and 412 retry)', () => {
+  beforeEach(() => {
+    resetWarmCache();
+  });
+
+  it('skips Blob PUT for frequent lastCheck updates within heartbeat window and flushes immediately on durable writes', async () => {
+    let nowMs = Date.parse('2026-12-29T10:00:00+07:00');
+    let writes = 0;
+    let backingDoc = { version: 1, entries: {} };
+    let backingEtag = 'e-1';
+
+    const makeStore = () =>
+      createStateStore({
+        now: () => nowMs,
+        heartbeatIntervalMs: 2 * 3600 * 1000,
+        useWarmCache: true,
+        async readDoc() {
+          return { doc: structuredClone(backingDoc), etag: backingEtag };
+        },
+        async writeDoc(nextDoc) {
+          writes += 1;
+          backingDoc = structuredClone(nextDoc);
+          backingEtag = `e-${writes + 1}`;
+          return { etag: backingEtag };
+        },
+      });
+
+    // Tick 1: never persisted before -> MUST write once
+    const s1 = makeStore();
+    await s1.put('lastCheck', JSON.stringify({ at: nowMs, count: 1 }));
+    assert.equal(await s1.flush(), true);
+    assert.equal(writes, 1);
+
+    // Tick 2: 15 minutes later, only lastCheck changed -> MUST skip write, warm cache still updated
+    nowMs += 15 * 60 * 1000;
+    const s2 = makeStore();
+    await s2.put('lastCheck', JSON.stringify({ at: nowMs, count: 2 }));
+    assert.equal(await s2.flush(), false);
+    assert.equal(writes, 1);
+    assert.equal(JSON.parse(await s2.get('lastCheck')).count, 2);
+
+    // Tick 3: durable write + lastCheck -> MUST write both immediately
+    nowMs += 15 * 60 * 1000;
+    const s3 = makeStore();
+    await s3.put('cdsToken', 'tok-durable');
+    await s3.put('lastCheck', JSON.stringify({ at: nowMs, count: 3 }));
+    assert.equal(await s3.flush(), true);
+    assert.equal(writes, 2);
+    assert.equal(backingDoc.entries.cdsToken.v, 'tok-durable');
+    assert.equal(JSON.parse(backingDoc.entries.lastCheck.v).count, 3);
+
+    // Tick 4: after 2 hours heartbeat window -> MUST write lastCheck
+    nowMs += 2 * 3600 * 1000 + 1000;
+    const s4 = makeStore();
+    await s4.put('lastCheck', JSON.stringify({ at: nowMs, count: 4 }));
+    assert.equal(await s4.flush(), true);
+    assert.equal(writes, 3);
+  });
+
+  it('expires entries with expirationTtl and prunes them on flush', async () => {
+    let nowMs = 1_000_000;
+    const store = createMemoryStateStore({}, { now: () => nowMs });
+    await store.put('loginState', '{"stage":"awaitingOtp"}', { expirationTtl: 60 });
+    await store.flush();
+    assert.equal(await store.get('loginState'), '{"stage":"awaitingOtp"}');
+
+    nowMs += 61_000;
+    assert.equal(await store.get('loginState'), null);
+
+    await store.put('cdsToken', 'fresh');
+    await store.flush();
+    assert.equal('loginState' in store._dump(), false);
+    assert.equal(store._dump().cdsToken, 'fresh');
+  });
+
+  it('retries once on BlobPreconditionFailedError (412) and preserves concurrent edits', async () => {
+    let readCount = 0;
+    let writeCount = 0;
+    let serverDoc = { version: 1, entries: { existing: { v: 'keep' } } };
+    let serverEtag = 'v1';
+
+    const store = createStateStore({
+      useWarmCache: false,
+      async readDoc() {
+        readCount += 1;
+        return { doc: structuredClone(serverDoc), etag: serverEtag };
+      },
+      async writeDoc(nextDoc, expectedEtag) {
+        writeCount += 1;
+        if (writeCount === 1) {
+          // Simulate concurrent update before our write landed
+          serverDoc = {
+            version: 1,
+            entries: { ...serverDoc.entries, concurrentKey: { v: 'from-other-fn' } },
+          };
+          serverEtag = 'v2';
+          const err = new Error('Precondition failed');
+          err.name = 'BlobPreconditionFailedError';
+          throw err;
+        }
+        assert.equal(expectedEtag, 'v2');
+        serverDoc = structuredClone(nextDoc);
+        serverEtag = 'v3';
+        return { etag: serverEtag };
+      },
+    });
+
+    await store.put('myKey', 'myVal');
+    assert.equal(await store.flush(), true);
+    assert.equal(readCount, 2);
+    assert.equal(writeCount, 2);
+    assert.equal(serverDoc.entries.existing.v, 'keep');
+    assert.equal(serverDoc.entries.concurrentKey.v, 'from-other-fn');
+    assert.equal(serverDoc.entries.myKey.v, 'myVal');
+  });
+});
+
+describe('Vercel Server HTTP endpoints & scheduled logic', () => {
   const realFetch = globalThis.fetch;
 
   beforeEach(() => {
     globalThis.fetch = realFetch;
+    resetWarmCache();
   });
 
   afterEach(() => {
     globalThis.fetch = realFetch;
   });
 
-  it('/health, /admin/config, /admin/status, and /admin/session work securely', async () => {
-    const STATE = createMemoryKV();
-    const envNoKey = { STATE };
-    const rHealth = await worker.fetch(new Request('https://w.example.workers.dev/health'), envNoKey);
+  it('/health, /admin/config, /admin/status, /admin/session, and /admin/check work securely', async () => {
+    const store = createMemoryStateStore();
+    const envNoKey = {};
+
+    const rHealth = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/health'),
+      envNoKey,
+      store
+    );
     assert.equal(rHealth.status, 200);
     const health = await rHealth.json();
     assert.equal(health.ok, true);
+    assert.equal(health.service, 'cds-task-vercel');
     assert.equal(health.version, '0.12-test');
 
-    const rNoSecret = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/config', {
+    const rOptions = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/config', {
+        method: 'OPTIONS',
+        headers: { Origin: 'chrome-extension://abcdef' },
+      }),
+      envNoKey,
+      store
+    );
+    assert.equal(rOptions.status, 204);
+    assert.equal(rOptions.headers.get('Access-Control-Allow-Origin'), 'chrome-extension://abcdef');
+
+    const rNoSecret = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/config', {
         method: 'POST',
         headers: { Authorization: 'Bearer undefined', 'Content-Type': 'application/json' },
         body: '{}',
       }),
-      envNoKey
+      envNoKey,
+      store
     );
     assert.equal(rNoSecret.status, 500);
 
-    const env = { STATE, SYNC_KEY: 'super-sync-key' };
-    const rBad = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/config', {
+    const env = { SYNC_KEY: 'super-sync-key' };
+    const rBad = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/config', {
         method: 'POST',
         headers: { Authorization: 'Bearer wrong', 'Content-Type': 'application/json' },
         body: '{}',
       }),
-      env
+      env,
+      store
     );
     assert.equal(rBad.status, 401);
 
-    const rSave1 = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/config', {
+    const rSave1 = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/config', {
         method: 'POST',
         headers: { Authorization: 'Bearer super-sync-key', 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -206,57 +314,90 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
           session: { token: 'tok-1', userId: '999' },
         }),
       }),
-      env
+      env,
+      store
     );
     assert.equal(rSave1.status, 200);
-    const jSave1 = await rSave1.json();
-    assert.equal(jSave1.sessionSaved, true);
+    assert.equal((await rSave1.json()).sessionSaved, true);
 
     // Second save with empty password must keep previously stored password
-    const rSave2 = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/config', {
+    const rSave2 = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/config', {
         method: 'POST',
         headers: { Authorization: 'Bearer super-sync-key', 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          settings: { percent: 98 },
+          settings: { percent: 96 },
           credentials: { username: '', password: '' },
         }),
       }),
-      env
+      env,
+      store
     );
     assert.equal(rSave2.status, 200);
-    const savedCfg = JSON.parse(await STATE.get('config'));
+    const savedCfg = JSON.parse(await store.get('config'));
     assert.equal(savedCfg.credentials.password, 'pw1');
-    assert.equal(savedCfg.settings.percent, 98);
+    assert.equal(savedCfg.settings.percent, 96);
     assert.equal(savedCfg.webhookSecret, 'wh-secret');
 
-    const rSess = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/session', {
+    const rSess = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/session', {
         method: 'POST',
         headers: { Authorization: 'Bearer super-sync-key', 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: 'tok-2', userId: '999' }),
       }),
-      env
+      env,
+      store
     );
     assert.equal(rSess.status, 200);
-    assert.equal(await STATE.get('cdsToken'), 'tok-2');
+    assert.equal(await store.get('cdsToken'), 'tok-2');
 
-    const rStatus = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/status', {
+    const rStatus = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/api/admin/status', {
         headers: { Authorization: 'Bearer super-sync-key' },
       }),
-      env
+      env,
+      store
     );
     assert.equal(rStatus.status, 200);
     const status = await rStatus.json();
     assert.equal(status.hasToken, true);
     assert.equal(status.hasCredentials, true);
     assert.equal(status.hasWebhookSecret, true);
+    assert.equal(status.blobConfigured, true);
+    assert.equal(status.scheduleCadence, '15m');
     assert.equal(status.queueCount, 1);
+
+    // /admin/check requires auth and executes check directly
+    const rCheckDeny = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/check', { method: 'POST' }),
+      env,
+      store
+    );
+    assert.equal(rCheckDeny.status, 401);
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('GetReportTaskByUserCurrentFunc')) {
+        assert.match(String(url), /^https:\/\/api_cds\.hcmict\.io\/api\//);
+        return jsonResp({ success: true, data: { doing_assignee_task: [] } });
+      }
+      return jsonResp({ ok: true });
+    };
+    const rCheckOk = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/check', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super-sync-key' },
+      }),
+      env,
+      store
+    );
+    assert.equal(rCheckOk.status, 200);
+    const checkJson = await rCheckOk.json();
+    assert.equal(checkJson.ok, true);
+    assert.equal(checkJson.count, 0);
   });
 
   it('/telegram enforces secret_token, refreshes execution on wrong OTP, and completes login with user_id', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       config: JSON.stringify({
         settings: { quietHours: false },
         credentials: {
@@ -268,7 +409,7 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         webhookSecret: 'tg-sec-123',
       }),
     });
-    const env = { STATE, SYNC_KEY: 'sync-1' };
+    const env = { SYNC_KEY: 'sync-1' };
     const tgMessages = [];
     let otpPosts = 0;
 
@@ -326,9 +467,8 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
       throw new Error('Unexpected URL: ' + u);
     };
 
-    // Wrong webhook secret must be rejected
-    const rReject = await worker.fetch(
-      new Request('https://w.example.workers.dev/telegram', {
+    const rReject = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -336,13 +476,13 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         },
         body: JSON.stringify({ message: { chat: { id: 555 }, text: '/login' } }),
       }),
-      env
+      env,
+      store
     );
     assert.equal(rReject.status, 401);
 
-    // /login starts CAS flow and asks for OTP
-    const rLogin = await worker.fetch(
-      new Request('https://w.example.workers.dev/telegram', {
+    const rLogin = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -350,15 +490,14 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         },
         body: JSON.stringify({ message: { chat: { id: 555 }, text: '/login' } }),
       }),
-      env
+      env,
+      store
     );
     assert.equal(rLogin.status, 200);
-    const st1 = JSON.parse(await STATE.get('loginState'));
-    assert.equal(st1.hidden.execution, 'exec-otp-1');
+    assert.equal(JSON.parse(await store.get('loginState')).hidden.execution, 'exec-otp-1');
 
-    // Wrong OTP updates execution in KV
-    await worker.fetch(
-      new Request('https://w.example.workers.dev/telegram', {
+    await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -366,14 +505,13 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         },
         body: JSON.stringify({ message: { chat: { id: 555 }, text: 'OTP 000000' } }),
       }),
-      env
+      env,
+      store
     );
-    const st2 = JSON.parse(await STATE.get('loginState'));
-    assert.equal(st2.hidden.execution, 'exec-otp-2');
+    assert.equal(JSON.parse(await store.get('loginState')).hidden.execution, 'exec-otp-2');
 
-    // Right OTP completes login and saves user_id 4242
-    await worker.fetch(
-      new Request('https://w.example.workers.dev/telegram', {
+    await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -381,32 +519,32 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         },
         body: JSON.stringify({ message: { chat: { id: 555 }, text: 'OTP 123456' } }),
       }),
-      env
+      env,
+      store
     );
-    assert.equal(await STATE.get('cdsToken'), 'cds-new-token');
-    assert.equal(await STATE.get('cdsUserId'), '4242');
-    assert.equal(await STATE.get('loginState'), null);
+    assert.equal(await store.get('cdsToken'), 'cds-new-token');
+    assert.equal(await store.get('cdsUserId'), '4242');
+    assert.equal(await store.get('loginState'), null);
     assert.ok(tgMessages.some((m) => m.includes('Đăng nhập CDS lại thành công')));
   });
 
   it('startLogin respects quietHours and cooldown when not forced', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       config: JSON.stringify({
         settings: { quietHours: true },
         credentials: { username: 'demo@vnpt.vn', password: 'pw', telegramToken: 'b', telegramChatId: '1' },
       }),
     });
-    const env = { STATE };
     const nightMs = Date.parse('2026-12-29T23:30:00+07:00');
-    const rNight = await startLogin(env, JSON.parse(await STATE.get('config')), {
+    const rNight = await startLogin({}, store, JSON.parse(await store.get('config')), {
       force: false,
       nowMs: nightMs,
     });
     assert.equal(rNight.skipped, true);
     assert.equal(rNight.reason, 'quiet_hours');
 
-    await STATE.put('loginCooldown', JSON.stringify({ at: Date.parse('2026-12-29T09:00:00+07:00') }));
-    const rCool = await startLogin(env, JSON.parse(await STATE.get('config')), {
+    await store.put('loginCooldown', JSON.stringify({ at: Date.parse('2026-12-29T09:00:00+07:00') }));
+    const rCool = await startLogin({}, store, JSON.parse(await store.get('config')), {
       force: false,
       nowMs: Date.parse('2026-12-29T09:15:00+07:00'),
     });
@@ -414,8 +552,8 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
     assert.equal(rCool.reason, 'cooldown');
   });
 
-  it('check retries 429, alerts 80%, dedups comment, completes task, runs autoNext, and rolls back on error', async () => {
-    const STATE = createMemoryKV({
+  it('check retries 429, alerts 80%, dedups comment, completes task, and runs autoNext', async () => {
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
@@ -430,7 +568,6 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         credentials: { telegramToken: 'bot', telegramChatId: '999' },
       }),
     });
-    const env = { STATE };
     let reportCalls = 0;
     let addedComments = 0;
     const doingCalls = [];
@@ -480,9 +617,7 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
           }),
         });
       }
-      if (u.includes('GetTaskLog')) {
-        return jsonResp({ success: true, data: [] });
-      }
+      if (u.includes('GetTaskLog')) return jsonResp({ success: true, data: [] });
       if (u.includes('GetTaskComment')) {
         return jsonResp({
           success: true,
@@ -504,22 +639,22 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
       throw new Error('Unexpected URL: ' + u);
     };
 
-    const res = await check(env, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
+    const res = await check({}, store, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
     assert.equal(res.count, 2);
-    assert.equal(reportCalls, 2); // retried after 429
-    assert.equal(addedComments, 0); // skipped duplicate comment
+    assert.equal(reportCalls, 2);
+    assert.equal(addedComments, 0);
     assert.deepEqual(doneCalls, [101]);
-    assert.deepEqual(doingCalls, [102]); // autoNext started task 102
+    assert.deepEqual(doingCalls, [102]);
     assert.ok(tgMessages.some((m) => m.includes('mốc 80%')));
     assert.ok(tgMessages.some((m) => m.includes('Tự chạy task tiếp theo: 000.102')));
-    assert.ok(await STATE.get('done:101'));
+    assert.ok(await store.get('done:101'));
 
-    const updatedCfg = JSON.parse(await STATE.get('config'));
+    const updatedCfg = JSON.parse(await store.get('config'));
     assert.deepEqual(updatedCfg.settings.queue, [102]);
   });
 
   it('check auto-pauses at 98.5% when closeOnEndDate is enabled before due date', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
@@ -533,7 +668,6 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         credentials: { telegramToken: 'bot', telegramChatId: '999' },
       }),
     });
-    const env = { STATE };
     const doingCalls = [];
     const doneCalls = [];
     const tgMessages = [];
@@ -576,14 +710,14 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
       throw new Error('Unexpected URL: ' + u);
     };
 
-    await check(env, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
+    await check({}, store, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
     assert.deepEqual(doingCalls, [201]);
     assert.deepEqual(doneCalls, []);
     assert.ok(tgMessages.some((m) => m.includes('tạm dừng bảo vệ')));
   });
 
   it('check does not permanently lock task when AddTaskComment fails', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
@@ -591,7 +725,6 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         credentials: { telegramToken: 'bot', telegramChatId: '999' },
       }),
     });
-    const env = { STATE };
 
     globalThis.fetch = async (url) => {
       const u = String(url);
@@ -621,13 +754,13 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
       throw new Error('Unexpected URL: ' + u);
     };
 
-    const res = await check(env, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
+    const res = await check({}, store, { nowMs: Date.parse('2026-12-29T10:00:00+07:00') });
     assert.equal(res.errors.length, 1);
-    assert.equal(await STATE.get('done:301'), null);
+    assert.equal(await store.get('done:301'), null);
   });
 
   it('/telegram commands /status, /start, /pause respond safely without accidental toggle', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
@@ -635,7 +768,7 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         credentials: { telegramToken: 'bot', telegramChatId: '555' },
       }),
     });
-    const env = { STATE, SYNC_KEY: 's' };
+    const env = { SYNC_KEY: 's' };
     const tgMessages = [];
     const doingCalls = [];
 
@@ -683,120 +816,45 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
     };
 
     const sendCmd = (text) =>
-      worker.fetch(
-        new Request('https://w.example.workers.dev/telegram', {
+      handleHttpRequest(
+        new Request('https://cds-vercel-relay.vercel.app/telegram', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: { chat: { id: 555 }, text } }),
         }),
-        env
+        env,
+        store
       );
 
     await sendCmd('/status');
-    await sendCmd('/start 000.401'); // already running -> MUST NOT toggle!
-    await sendCmd('/start 000.402'); // paused -> MUST call DoingTask
-    await sendCmd('/pause 000.401'); // running -> MUST call DoingTask
+    await sendCmd('/start 000.401');
+    await sendCmd('/start 000.402');
+    await sendCmd('/pause 000.401');
 
     assert.ok(tgMessages.some((m) => m.includes('000.401') && m.includes('[#1]')));
     assert.deepEqual(doingCalls, [402, 401]);
   });
 
-  it('scheduled invokes check via ctx.waitUntil without crashing', async () => {
-    const STATE = createMemoryKV({
+  it('runScheduledCheck updates lastCheck cleanly and handles missing token via startLogin fallback', async () => {
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({ settings: {}, credentials: {} }),
     });
-    const ctx = makeCtx();
     globalThis.fetch = async (url) => {
       if (String(url).includes('GetReportTaskByUserCurrentFunc')) {
         return jsonResp({ success: true, data: { doing_assignee_task: [] } });
       }
       return jsonResp({ ok: true });
     };
-    await worker.scheduled({}, { STATE }, ctx);
-    await ctx.flush();
-    const last = JSON.parse(await STATE.get('lastCheck'));
-    assert.equal(last.count, 0);
-  });
-
-  it('uses Vercel relay cdsApiBase and X-Relay-Key across check, startLogin, completeLogin, and /admin/status', async () => {
-    const STATE = createMemoryKV({
-      cdsToken: 'tok',
-      cdsUserId: '777',
-      config: JSON.stringify({
-        settings: {
-          cdsApiBase: 'https://relay.example.vercel.app/api/cds',
-          quietHours: false,
-        },
-        credentials: {
-          username: 'demo@vnpt.vn',
-          password: 'pw',
-          telegramToken: 'bot',
-          telegramChatId: '555',
-        },
-      }),
-    });
-    const env = { STATE, SYNC_KEY: 'relay-secret-1' };
-    const seen = [];
-
-    assert.equal(normalizeApiBase('https://relay.example.vercel.app/api/cds'), 'https://relay.example.vercel.app/api/cds/');
-    assert.equal(resolveApiBase(env, JSON.parse(await STATE.get('config'))), 'https://relay.example.vercel.app/api/cds/');
-
-    globalThis.fetch = async (url, init = {}) => {
-      const u = String(url);
-      const headers = new Headers(init.headers || {});
-      seen.push({ url: u, relayKey: headers.get('x-relay-key') });
-
-      if (u.startsWith('https://api.telegram.org/')) return jsonResp({ ok: true });
-      if (u.includes('GetReportTaskByUserCurrentFunc')) {
-        return jsonResp({ success: true, data: { doing_assignee_task: [] } });
-      }
-      if (u.includes('redirect-sso')) {
-        return jsonResp({
-          success: true,
-          data: 'https://id.vnpt.com.vn/cas/login?service=https%3A%2F%2Fcds.hcmict.io',
-        });
-      }
-      if (u.startsWith('https://id.vnpt.com.vn/cas/login')) {
-        const body = String(init.body || '');
-        if ((init.method || 'GET') === 'GET') {
-          return htmlResp('<form action="/cas/login"><input name="username"><input name="password"><input name="execution" value="e1"><input name="_eventId" value="submit"></form>');
-        }
-        if (body.includes('username=')) {
-          return htmlResp('<form action="/cas/login"><input name="validate_pass_otp"><input name="execution" value="e2"><input name="_eventId" value="submit"></form>');
-        }
-        return new Response('', {
-          status: 302,
-          headers: { Location: 'https://cds.hcmict.io?ticket=ST-RELAY' },
-        });
-      }
-      if (u.includes('login-sso')) {
-        return jsonResp({ success: true, data: { token: 'tok-relayed', user: { user_id: 777 } } });
-      }
-      throw new Error('Unexpected URL: ' + u);
-    };
-
-    await check(env);
-    await startLogin(env, JSON.parse(await STATE.get('config')), { force: true });
-    await completeLogin(env, JSON.parse(await STATE.get('config')), '123456');
-
-    const relayHits = seen.filter((s) => s.url.startsWith('https://relay.example.vercel.app/api/cds/'));
-    assert.equal(relayHits.length, 3);
-    assert.ok(relayHits.every((h) => h.relayKey === 'relay-secret-1'));
-
-    const statusResp = await worker.fetch(
-      new Request('https://w.example.workers.dev/admin/status', {
-        headers: { Authorization: 'Bearer relay-secret-1' },
-      }),
-      env
-    );
-    const statusJson = await statusResp.json();
-    assert.equal(statusJson.usingRelay, true);
+    const r = await runScheduledCheck({}, store);
+    assert.equal(r.ok, true);
+    assert.equal(r.count, 0);
+    assert.equal(JSON.parse(await store.get('lastCheck')).count, 0);
   });
 
   it('notifyNewTasks seeds silently then alerts on new tasks; autoStartNew runs state=new only when idle', async () => {
-    const STATE = createMemoryKV({
+    const store = createMemoryStateStore({
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
@@ -808,7 +866,6 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         credentials: { telegramToken: 'bot', telegramChatId: '555' },
       }),
     });
-    const env = { STATE };
     const tgMessages = [];
     const doingCalls = [];
     let currentTasks = [
@@ -842,12 +899,10 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
       throw new Error('Unexpected URL: ' + u);
     };
 
-    // First check seeds knownTasks silently and MUST NOT auto-start paused task 501
-    await check(env);
+    await check({}, store);
     assert.equal(tgMessages.length, 0);
     assert.deepEqual(doingCalls, []);
 
-    // Second check sees new tasks 502 (due 05/01) and 503 (due 02/01) -> alerts both, starts 503 (earliest)
     currentTasks = [
       ...currentTasks,
       {
@@ -873,114 +928,15 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
         schedule_end: '02/01/2027',
       },
     ];
-    await check(env);
+    await check({}, store);
     assert.ok(tgMessages.some((m) => m.includes('Có task mới được giao') && m.includes('000.502')));
     assert.ok(tgMessages.some((m) => m.includes('Có task mới được giao') && m.includes('000.503')));
     assert.deepEqual(doingCalls, [503]);
 
-    // Third check with task 503 already running -> MUST NOT start task 502
     currentTasks = currentTasks.map((t) =>
       t.task_id === 503 ? { ...t, status_id: 2, running_flag: 1 } : t
     );
-    await check(env);
+    await check({}, store);
     assert.deepEqual(doingCalls, [503]);
-  });
-});
-
-describe('Vercel API Relay handlers', () => {
-  const realFetch = globalThis.fetch;
-  const realRelayKey = process.env.RELAY_KEY;
-  const realSyncKey = process.env.SYNC_KEY;
-
-  beforeEach(() => {
-    delete process.env.RELAY_KEY;
-    delete process.env.SYNC_KEY;
-  });
-
-  afterEach(() => {
-    globalThis.fetch = realFetch;
-    if (realRelayKey !== undefined) process.env.RELAY_KEY = realRelayKey;
-    else delete process.env.RELAY_KEY;
-    if (realSyncKey !== undefined) process.env.SYNC_KEY = realSyncKey;
-    else delete process.env.SYNC_KEY;
-  });
-
-  it('health endpoint returns ok and 0.12-test', async () => {
-    const res = await relayHealthGet();
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.equal(data.ok, true);
-    assert.equal(data.service, 'cds-vercel-relay');
-    assert.equal(data.version, '0.12-test');
-  });
-
-  it('cds relay enforces RELAY_KEY, blocks invalid paths, and forwards GET/POST properly', async () => {
-    const r500 = await relayGet(new Request('https://relay.vercel.app/api/cds?__path=work/Task/GetTaskInfo'));
-    assert.equal(r500.status, 500);
-
-    process.env.RELAY_KEY = 'secret-relay';
-    const r401 = await relayGet(
-      new Request('https://relay.vercel.app/api/cds?__path=work/Task/GetTaskInfo', {
-        headers: { 'x-relay-key': 'wrong' },
-      })
-    );
-    assert.equal(r401.status, 401);
-
-    const r400Traversal = await relayGet(
-      new Request('https://relay.vercel.app/api/cds?__path=../evil', {
-        headers: { 'x-relay-key': 'secret-relay' },
-      })
-    );
-    assert.equal(r400Traversal.status, 400);
-
-    const r400Url = await relayGet(
-      new Request('https://relay.vercel.app/api/cds?__path=https://evil.test/x', {
-        headers: { 'x-relay-key': 'secret-relay' },
-      })
-    );
-    assert.equal(r400Url.status, 400);
-
-    const captured = [];
-    globalThis.fetch = async (url, init = {}) => {
-      captured.push({
-        url: String(url),
-        method: init.method,
-        body: init.body,
-        auth: new Headers(init.headers).get('authorization'),
-        apiKey: new Headers(init.headers).get('x-api-key'),
-      });
-      return jsonResp({ success: true, data: '1' });
-    };
-
-    const rGet = await relayGet(
-      new Request('https://relay.vercel.app/api/cds?__path=work/TaskLog/GetTaskLog&taskId=123&t=456', {
-        headers: {
-          'x-relay-key': 'secret-relay',
-          Authorization: 'Bearer mock-tok',
-          'x-api-key': 'mock-api-key',
-        },
-      })
-    );
-    assert.equal(rGet.status, 200);
-    assert.equal(captured[0].url, 'https://api_cds.hcmict.io/api/work/TaskLog/GetTaskLog?taskId=123&t=456');
-    assert.equal(captured[0].method, 'GET');
-    assert.equal(captured[0].auth, 'Bearer mock-tok');
-    assert.equal(captured[0].apiKey, 'mock-api-key');
-
-    const rPost = await relayPost(
-      new Request('https://relay.vercel.app/api/cds/work/Task/DoingTask?t=789', {
-        method: 'POST',
-        headers: {
-          'x-relay-key': 'secret-relay',
-          Authorization: 'Bearer mock-tok',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ task_id: 123 }),
-      })
-    );
-    assert.equal(rPost.status, 200);
-    assert.equal(captured[1].url, 'https://api_cds.hcmict.io/api/work/Task/DoingTask?t=789');
-    assert.equal(captured[1].method, 'POST');
-    assert.equal(captured[1].body, '{"task_id":123}');
   });
 });

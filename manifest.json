@@ -31,13 +31,13 @@
       "run_at": "document_idle"
     }
   ],
-  "description": "Theo dõi task CDS, cảnh báo Telegram, tự hoàn thành theo %, tiện ích đăng nhập CAS và đồng bộ Cloudflare Worker + Vercel Relay.",
+  "description": "Theo dõi task CDS, cảnh báo Telegram, tự hoàn thành theo %, tiện ích đăng nhập CAS và chạy 24/7 trên Vercel.",
   "host_permissions": [
     "https://cds.hcmict.io/*",
     "https://api_cds.hcmict.io/*",
     "https://id.vnpt.com.vn/*",
     "https://api.telegram.org/*",
-    "https://*.workers.dev/*"
+    "https://*.vercel.app/*"
   ],
   "optional_host_permissions": [
     "https://*/*"

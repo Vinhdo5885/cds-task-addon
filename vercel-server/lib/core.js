@@ -1,43 +1,25 @@
-// CDS Task Cloudflare Worker 0.12-test
-// Single-file ES module (no npm dependencies) so it can be pasted directly
-// into Cloudflare Dashboard OR deployed via worker/wrangler.jsonc.
+// CDS Task Vercel Server 0.12-test (100% Vercel — no Cloudflare Worker required)
 //
-// Bindings & Secrets:
-//   KV binding: STATE
-//   Required secret: SYNC_KEY
-//   Recommended secrets (take priority over values synced from addon KV):
-//     CDS_USERNAME, CDS_PASSWORD, CDS_USER_ID,
-//     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
-//     TG_WEBHOOK_SECRET (optional), CDS_API_KEY (optional), CDS_TOKEN (optional),
-//     CDS_API_BASE (optional, Vercel relay URL to bypass Cloudflare 1016 on api_cds),
-//     CDS_RELAY_KEY (optional, defaults to SYNC_KEY when using relay)
+// Storage: private Vercel Blob (via state store wrapper)
+// Schedule: Vercel Schedules (*/15 * * * * Asia/Ho_Chi_Minh, private api/cron.js)
+//
+// Required env var:
+//   SYNC_KEY
+// Recommended env vars (override values synced from addon):
+//   CDS_USERNAME, CDS_PASSWORD, CDS_USER_ID,
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+//   TG_WEBHOOK_SECRET (optional), CDS_API_KEY (optional), CDS_TOKEN (optional)
 
-const WORKER_VERSION = '0.12-test';
+export const SERVER_VERSION = '0.12-test';
+export const SERVICE_NAME = 'cds-task-vercel';
+export const SCHEDULE_CADENCE = '15m';
+
 const API = 'https://api_cds.hcmict.io/api/';
-const MAX_KNOWN_TASKS = 200;
-
-export function normalizeApiBase(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return API;
-  return s.endsWith('/') ? s : `${s}/`;
-}
-
-export function resolveApiBase(env, cfg = {}) {
-  return normalizeApiBase(env.CDS_API_BASE || cfg.settings?.cdsApiBase || API);
-}
-
-function relayHeaders(env, cfg = {}, apiBase) {
-  const headers = {};
-  if (apiBase !== API) {
-    const relayKey = env.CDS_RELAY_KEY || env.SYNC_KEY || '';
-    if (relayKey) headers['X-Relay-Key'] = relayKey;
-  }
-  return headers;
-}
 const SERVICE_URL = 'https://cds.hcmict.io';
 const CAS_HOST = 'id.vnpt.com.vn';
 const ALERT_THRESHOLDS = [80, 90, 95];
 const SAFETY_PAUSE_PCT = 98.5;
+const MAX_KNOWN_TASKS = 200;
 const DONE_LOCK_TTL_S = 24 * 3600;
 const PAUSE_LOCK_TTL_S = 24 * 3600;
 const ALERT_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -48,10 +30,29 @@ const RETRY_DELAYS_MS = [1200, 2200];
 const QUIET_START_HOUR = 21;
 const QUIET_END_HOUR = 7;
 
-const json = (data, status = 200) =>
+function buildCorsHeaders(req) {
+  const origin = req?.headers?.get('origin') || '';
+  const headers = {
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Telegram-Bot-Api-Secret-Token',
+    'Access-Control-Max-Age': '86400',
+  };
+  if (origin && (origin.startsWith('chrome-extension://') || origin.startsWith('extension://'))) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  } else {
+    headers['Access-Control-Allow-Origin'] = '*';
+  }
+  return headers;
+}
+
+const json = (data, status = 200, req = null) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...buildCorsHeaders(req),
+    },
   });
 
 function logInfo(message, extra = {}) {
@@ -221,11 +222,11 @@ export async function verifySecret(provided, expected) {
   if (typeof provided !== 'string' || provided.length === 0) return false;
   const encoder = new TextEncoder();
   const [providedHash, expectedHash] = await Promise.all([
-    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
-    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+    globalThis.crypto.subtle.digest('SHA-256', encoder.encode(provided)),
+    globalThis.crypto.subtle.digest('SHA-256', encoder.encode(expected)),
   ]);
-  if (typeof crypto.subtle.timingSafeEqual === 'function') {
-    return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
+  if (typeof globalThis.crypto.subtle.timingSafeEqual === 'function') {
+    return globalThis.crypto.subtle.timingSafeEqual(providedHash, expectedHash);
   }
   const a = new Uint8Array(providedHash);
   const b = new Uint8Array(expectedHash);
@@ -236,8 +237,8 @@ export async function verifySecret(provided, expected) {
   return diff === 0;
 }
 
-async function readJsonKV(env, key, fallback) {
-  const raw = await env.STATE.get(key);
+async function readJsonStore(store, key, fallback) {
+  const raw = await store.get(key);
   if (!raw) return fallback;
   try {
     return JSON.parse(raw);
@@ -259,7 +260,7 @@ export function resolveCreds(env, cfg = {}) {
   };
 }
 
-async function tg(env, creds, text) {
+async function tg(creds, text) {
   if (!creds?.telegramToken || !creds?.telegramChatId) return false;
   try {
     const r = await fetch(`https://api.telegram.org/bot${creds.telegramToken}/sendMessage`, {
@@ -279,16 +280,16 @@ async function tg(env, creds, text) {
   }
 }
 
-async function tgErrorWithCooldown(env, creds, message) {
+async function tgErrorWithCooldown(store, creds, message) {
   const nowMs = Date.now();
-  const prev = await readJsonKV(env, 'lastErrorAlert', null);
+  const prev = await readJsonStore(store, 'lastErrorAlert', null);
   if (prev && prev.message === message && nowMs - Number(prev.at) < ERROR_ALERT_COOLDOWN_MS) {
     return false;
   }
-  await env.STATE.put('lastErrorAlert', JSON.stringify({ message, at: nowMs }), {
+  await store.put('lastErrorAlert', JSON.stringify({ message, at: nowMs }), {
     expirationTtl: 3600,
   });
-  return tg(env, creds, message);
+  return tg(creds, message);
 }
 
 function extractErrorSnippet(rawText, status) {
@@ -300,17 +301,15 @@ async function cdsApi(ctx, path, body) {
   if (!ctx.token) {
     throw new Error('Chưa có CDS_TOKEN');
   }
-  const apiBase = ctx.apiBase || API;
   const headers = {
     'Content-Type': 'application/json',
     Authorization: 'Bearer ' + ctx.token,
-    ...(ctx.relayHeaders || {}),
   };
   if (ctx.creds.apiKey) {
     headers['x-api-key'] = ctx.creds.apiKey;
   }
   const sep = path.includes('?') ? '&' : '?';
-  const url = `${apiBase}${path}${sep}t=${Date.now()}`;
+  const url = `${API}${path}${sep}t=${Date.now()}`;
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
     const r = await fetch(url, {
@@ -438,16 +437,16 @@ function resolveActionUrl(action, fallbackUrl) {
   }
 }
 
-export async function startLogin(env, cfg = {}, options = {}) {
+export async function startLogin(env, store, cfg = {}, options = {}) {
   const { force = false, nowMs = Date.now() } = options;
   const creds = resolveCreds(env, cfg);
   const settings = cfg.settings || {};
 
   if (!creds.username || !creds.password) {
-    throw new Error('Chưa cấu hình Email đăng nhập VNPT / Mật khẩu VNPT (trong addon hoặc Secrets)');
+    throw new Error('Chưa cấu hình Email đăng nhập VNPT / Mật khẩu VNPT (trong addon hoặc Vercel env)');
   }
 
-  const existing = await readJsonKV(env, 'loginState', null);
+  const existing = await readJsonStore(store, 'loginState', null);
   if (!force && existing?.stage === 'awaitingOtp' && nowMs - Number(existing.createdAt) < 10 * 60 * 1000) {
     return { skipped: true, reason: 'already_awaiting_otp', state: existing };
   }
@@ -456,19 +455,15 @@ export async function startLogin(env, cfg = {}, options = {}) {
     if (settings.quietHours !== false && isQuietHour(nowMs)) {
       return { skipped: true, reason: 'quiet_hours' };
     }
-    const cooldown = await readJsonKV(env, 'loginCooldown', null);
+    const cooldown = await readJsonStore(store, 'loginCooldown', null);
     if (cooldown && nowMs - Number(cooldown.at) < LOGIN_COOLDOWN_MS) {
       return { skipped: true, reason: 'cooldown' };
     }
   }
 
-  const apiBase = resolveApiBase(env, cfg);
   const rr = await fetch(
-    `${apiBase}auth/authSSO/redirect-sso?service_url=${encodeURIComponent(SERVICE_URL)}`,
-    {
-      headers: relayHeaders(env, cfg, apiBase),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    }
+    `${API}auth/authSSO/redirect-sso?service_url=${encodeURIComponent(SERVICE_URL)}`,
+    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
   );
   const rj = await rr.json();
   const casUrl = rj?.data;
@@ -505,7 +500,7 @@ export async function startLogin(env, cfg = {}, options = {}) {
   const otpHtml = await postStep.response.text();
 
   if (!/validate_pass_otp/i.test(otpHtml)) {
-    await env.STATE.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'no_otp_form' }), {
+    await store.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'no_otp_form' }), {
       expirationTtl: 6 * 3600,
     });
     throw new Error('CAS chưa hiện form OTP — kiểm tra Email đăng nhập VNPT và mật khẩu');
@@ -522,13 +517,12 @@ export async function startLogin(env, cfg = {}, options = {}) {
   };
   state.createdAt = nowMs;
 
-  await env.STATE.put('loginState', JSON.stringify(state), { expirationTtl: 900 });
-  await env.STATE.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'otp_sent' }), {
+  await store.put('loginState', JSON.stringify(state), { expirationTtl: 900 });
+  await store.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'otp_sent' }), {
     expirationTtl: 6 * 3600,
   });
 
   await tg(
-    env,
     creds,
     '🔑 Phiên CDS hết hạn. Trả lời OTP theo mẫu:\nOTP 123456\n(Hoặc nhắn /login nếu OTP hết hạn)'
   );
@@ -536,9 +530,9 @@ export async function startLogin(env, cfg = {}, options = {}) {
   return { ok: true, stage: 'awaitingOtp' };
 }
 
-export async function completeLogin(env, cfg = {}, otp) {
+export async function completeLogin(env, store, cfg = {}, otp) {
   const creds = resolveCreds(env, cfg);
-  const state = await readJsonKV(env, 'loginState', null);
+  const state = await readJsonStore(store, 'loginState', null);
   if (!state || state.stage !== 'awaitingOtp') {
     throw new Error('Chưa có phiên chờ OTP — nhắn /login để bắt đầu');
   }
@@ -556,7 +550,7 @@ export async function completeLogin(env, cfg = {}, otp) {
     body: form.toString(),
   });
 
-  let loc = step.ticketLocation;
+  const loc = step.ticketLocation;
   if (!loc) {
     const html = await step.response.text();
     if (/validate_pass_otp/i.test(html)) {
@@ -572,7 +566,7 @@ export async function completeLogin(env, cfg = {}, otp) {
         },
         createdAt: Date.now(),
       };
-      await env.STATE.put('loginState', JSON.stringify(updatedState), { expirationTtl: 900 });
+      await store.put('loginState', JSON.stringify(updatedState), { expirationTtl: 900 });
       throw new Error('OTP không đúng hoặc đã hết hạn — bạn có thể nhắn lại OTP mới');
     }
     throw new Error('CAS chưa chuyển về CDS sau khi gửi OTP');
@@ -584,16 +578,12 @@ export async function completeLogin(env, cfg = {}, otp) {
     throw new Error('CAS không trả ticket');
   }
 
-  const apiBase = resolveApiBase(env, cfg);
-  const loginHeaders = {
-    'Content-Type': 'application/json',
-    ...relayHeaders(env, cfg, apiBase),
-  };
+  const loginHeaders = { 'Content-Type': 'application/json' };
   if (creds.apiKey) {
     loginHeaders['x-api-key'] = creds.apiKey;
   }
   const lr = await fetch(
-    `${apiBase}auth/authSSO/login-sso?ticket=${encodeURIComponent(ticket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
+    `${API}auth/authSSO/login-sso?ticket=${encodeURIComponent(ticket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
     {
       method: 'POST',
       headers: loginHeaders,
@@ -610,15 +600,15 @@ export async function completeLogin(env, cfg = {}, otp) {
     throw new Error(lj.message || 'CDS không trả token sau login-sso');
   }
 
-  await env.STATE.put('cdsToken', String(token));
+  await store.put('cdsToken', String(token));
   if (userId) {
-    await env.STATE.put('cdsUserId', String(userId));
+    await store.put('cdsUserId', String(userId));
   }
-  await env.STATE.delete('loginState');
-  await env.STATE.delete('loginCooldown');
-  await env.STATE.delete('lastErrorAlert');
+  await store.delete('loginState');
+  await store.delete('loginCooldown');
+  await store.delete('lastErrorAlert');
 
-  await tg(env, creds, '✅ Đăng nhập CDS lại thành công, Worker tiếp tục theo dõi task.');
+  await tg(creds, '✅ Đăng nhập CDS lại thành công, Vercel tiếp tục theo dõi task.');
   logInfo('cas login completed', { hasUserId: Boolean(userId) });
   return { ok: true, userId: userId ? String(userId) : '' };
 }
@@ -648,24 +638,16 @@ function pruneAlerts(alerts, nowMs) {
   return out;
 }
 
-async function buildApiContext(env, cfgOverride) {
-  const cfg = cfgOverride || (await readJsonKV(env, 'config', {}));
+async function buildApiContext(env, store, cfgOverride) {
+  const cfg = cfgOverride || (await readJsonStore(store, 'config', {}));
   const creds = resolveCreds(env, cfg);
-  const apiBase = resolveApiBase(env, cfg);
   const [storedToken, storedUid] = await Promise.all([
-    env.STATE.get('cdsToken'),
-    env.STATE.get('cdsUserId'),
+    store.get('cdsToken'),
+    store.get('cdsUserId'),
   ]);
   const token = storedToken || env.CDS_TOKEN || '';
   const uid = Number(storedUid || creds.userId) || 0;
-  return {
-    cfg,
-    creds,
-    token,
-    uid,
-    apiBase,
-    relayHeaders: relayHeaders(env, cfg, apiBase),
-  };
+  return { cfg, creds, token, uid };
 }
 
 async function loadTasks(ctx, nowMs = Date.now()) {
@@ -742,7 +724,7 @@ async function hasExistingComment(ctx, taskId, comment) {
   }
 }
 
-async function completeTaskFlow(env, ctx, task, allTasks, nowMs = Date.now()) {
+async function completeTaskFlow(store, ctx, task, allTasks, nowMs = Date.now()) {
   const s = ctx.cfg.settings || {};
   const noteTemplate = s.taskNotes?.[String(task.id)] || s.content || '';
   const commentText = renderContent(noteTemplate, task.raw);
@@ -774,7 +756,7 @@ async function completeTaskFlow(env, ctx, task, allTasks, nowMs = Date.now()) {
     throw new Error('CDS không xác nhận hoàn thành task');
   }
 
-  await env.STATE.put(`done:${task.id}`, String(nowMs), { expirationTtl: DONE_LOCK_TTL_S });
+  await store.put(`done:${task.id}`, String(nowMs), { expirationTtl: DONE_LOCK_TTL_S });
 
   let queue = Array.isArray(s.queue) ? s.queue.map(Number) : [];
   let queueChanged = false;
@@ -783,7 +765,7 @@ async function completeTaskFlow(env, ctx, task, allTasks, nowMs = Date.now()) {
     queueChanged = true;
     const nextCfg = { ...ctx.cfg, settings: { ...s, queue } };
     ctx.cfg = nextCfg;
-    await env.STATE.put('config', JSON.stringify(nextCfg));
+    await store.put('config', JSON.stringify(nextCfg));
   }
 
   let nextMsg = '';
@@ -800,18 +782,18 @@ async function completeTaskFlow(env, ctx, task, allTasks, nowMs = Date.now()) {
     }
   }
 
-  await tg(env, ctx.creds, `✅ Đã báo hoàn thành task\n${taskLine(task.raw, task.used, task.planned, nowMs)}${nextMsg}`);
+  await tg(ctx.creds, `✅ Đã báo hoàn thành task\n${taskLine(task.raw, task.used, task.planned, nowMs)}${nextMsg}`);
   logInfo('task completed', { taskId: task.id, code: task.code, queueChanged });
   return { ok: true, nextMsg };
 }
 
-export async function check(env, options = {}) {
+export async function check(env, store, options = {}) {
   const nowMs = options.nowMs || Date.now();
-  const ctx = await buildApiContext(env);
+  const ctx = await buildApiContext(env, store);
   const s = ctx.cfg.settings || {};
 
   const tasks = await loadTasks(ctx, nowMs);
-  const prevAlerts = await readJsonKV(env, 'alerts', {});
+  const prevAlerts = await readJsonStore(store, 'alerts', {});
   const alerts = pruneAlerts(prevAlerts, nowMs);
   let alertsDirty = Object.keys(alerts).length !== Object.keys(prevAlerts).length;
 
@@ -820,10 +802,10 @@ export async function check(env, options = {}) {
   const errors = [];
 
   // Detect newly assigned tasks without spamming on the very first run.
-  const rawKnown = await env.STATE.get('knownTasks');
+  const rawKnown = await store.get('knownTasks');
   if (rawKnown === null) {
     const seeded = tasks.map((t) => t.id).slice(-MAX_KNOWN_TASKS);
-    await env.STATE.put('knownTasks', JSON.stringify(seeded));
+    await store.put('knownTasks', JSON.stringify(seeded));
   } else {
     let knownList = [];
     try {
@@ -842,7 +824,6 @@ export async function check(env, options = {}) {
         if (s.notifyNewTasks !== false && task.state !== 'done') {
           const endLabel = task.scheduleEnd || 'chưa rõ';
           await tg(
-            env,
             ctx.creds,
             `📌 Có task mới được giao:\n${task.code} – ${task.name}\nHạn: ${endLabel} · Kế hoạch: ${task.planned} giờ`
           );
@@ -850,7 +831,7 @@ export async function check(env, options = {}) {
       }
     }
     if (knownDirty) {
-      await env.STATE.put('knownTasks', JSON.stringify(knownList.slice(-MAX_KNOWN_TASKS)));
+      await store.put('knownTasks', JSON.stringify(knownList.slice(-MAX_KNOWN_TASKS)));
     }
   }
 
@@ -865,7 +846,6 @@ export async function check(env, options = {}) {
             alerts[key] = nowMs;
             alertsDirty = true;
             await tg(
-              env,
               ctx.creds,
               `⚠ Task ${task.code} đã chạy ${task.pct.toFixed(1)}% giờ kế hoạch (mốc ${th}%)`
             );
@@ -884,17 +864,16 @@ export async function check(env, options = {}) {
         task.pct >= safetyPausePct
       ) {
         const pLock = `pause:${task.id}`;
-        if (!(await env.STATE.get(pLock))) {
+        if (!(await store.get(pLock))) {
           const pRes = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: task.id });
           if (String(pRes) !== '1') {
             throw new Error(`Không tạm dừng bảo vệ được task ${task.code}`);
           }
-          await env.STATE.put(pLock, String(nowMs), { expirationTtl: PAUSE_LOCK_TTL_S });
+          await store.put(pLock, String(nowMs), { expirationTtl: PAUSE_LOCK_TTL_S });
           task.state = 'pause';
           task.running = false;
           hasRunning = tasks.some((t) => t.running);
           await tg(
-            env,
             ctx.creds,
             `⏸ Đã tạm dừng bảo vệ task chờ tới ngày kết thúc (${task.scheduleEnd || 'chưa rõ'} ${s.closeTime || '17:00'})\n${taskLine(task.raw, task.used, task.planned, nowMs)}`
           );
@@ -913,8 +892,8 @@ export async function check(env, options = {}) {
         task.pct >= targetPct &&
         reachedEnd
       ) {
-        if (await env.STATE.get(`done:${task.id}`)) continue;
-        const doneRes = await completeTaskFlow(env, ctx, task, tasks, nowMs);
+        if (await store.get(`done:${task.id}`)) continue;
+        const doneRes = await completeTaskFlow(store, ctx, task, tasks, nowMs);
         task.state = 'done';
         task.running = false;
         hasRunning = Boolean(doneRes?.nextMsg) || tasks.some((t) => t.running);
@@ -966,7 +945,7 @@ export async function check(env, options = {}) {
           reason === 'queue'
             ? `▶ Đã tự chạy task trong hàng đợi:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
             : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
-        await tg(env, ctx.creds, msg);
+        await tg(ctx.creds, msg);
         logInfo('idle auto-start', { taskId: candidate.id, code: candidate.code, reason });
       }
     } catch (e) {
@@ -977,19 +956,48 @@ export async function check(env, options = {}) {
   }
 
   if (alertsDirty) {
-    await env.STATE.put('alerts', JSON.stringify(alerts));
+    await store.put('alerts', JSON.stringify(alerts));
   }
 
-  await env.STATE.put(
+  await store.put(
     'lastCheck',
     JSON.stringify({ at: nowMs, count: tasks.length, errors: errors.slice(0, 5) })
   );
 
   if (errors.length) {
-    await tgErrorWithCooldown(env, ctx.creds, `❌ CDS Worker lỗi:\n${errors.join('\n')}`);
+    await tgErrorWithCooldown(store, ctx.creds, `❌ CDS Vercel lỗi:\n${errors.join('\n')}`);
   }
 
-  return { count: tasks.length, errors };
+  return { count: tasks.length, errors, checkedAt: nowMs };
+}
+
+export async function runScheduledCheck(env, store, options = {}) {
+  try {
+    const res = await check(env, store, options);
+    return { ok: true, ...res };
+  } catch (e) {
+    const errMsg = e instanceof Error ? e.message : String(e);
+    const cfg = await readJsonStore(store, 'config', {});
+    const creds = resolveCreds(env, cfg);
+    logError('scheduled check failed', { error: errMsg });
+
+    if (/hết hạn|Chưa có CDS_TOKEN/.test(errMsg)) {
+      try {
+        const res = await startLogin(env, store, cfg, { force: false, nowMs: options.nowMs });
+        if (res?.skipped) {
+          logInfo('startLogin skipped', { reason: res.reason });
+        }
+        return { ok: false, error: errMsg, login: res };
+      } catch (loginErr) {
+        const msg = loginErr instanceof Error ? loginErr.message : String(loginErr);
+        await tgErrorWithCooldown(store, creds, '❌ Không mở được đăng nhập CDS: ' + msg);
+        return { ok: false, error: msg };
+      }
+    }
+
+    await tgErrorWithCooldown(store, creds, '❌ CDS Vercel: ' + errMsg);
+    return { ok: false, error: errMsg };
+  }
 }
 
 function findTaskByQuery(tasks, query) {
@@ -1003,41 +1011,40 @@ function findTaskByQuery(tasks, query) {
   );
 }
 
-async function handleTelegramCommand(env, cfg, text) {
-  const ctx = await buildApiContext(env, cfg);
+async function handleTelegramCommand(env, store, cfg, text) {
+  const ctx = await buildApiContext(env, store, cfg);
   const trimmed = String(text || '').trim();
 
   const otpMatch = /^OTP\s+(\d{4,8})$/i.exec(trimmed);
   if (otpMatch) {
     try {
-      await completeLogin(env, cfg, otpMatch[1]);
+      await completeLogin(env, store, cfg, otpMatch[1]);
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Đăng nhập CDS lỗi: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Đăng nhập CDS lỗi: ' + (e instanceof Error ? e.message : String(e)));
     }
     return;
   }
 
   if (/^\/login\b/i.test(trimmed)) {
     try {
-      await startLogin(env, cfg, { force: true });
+      await startLogin(env, store, cfg, { force: true });
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Không mở được đăng nhập CDS: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Không mở được đăng nhập CDS: ' + (e instanceof Error ? e.message : String(e)));
     }
     return;
   }
 
   if (/^\/help\b/i.test(trimmed)) {
     await tg(
-      env,
       ctx.creds,
       [
-        'Lệnh CDS Task Worker:',
+        'Lệnh CDS Task Vercel:',
         '/status — Xem task đang làm, % và ETA',
         '/start <mã> — Chạy task',
         '/pause <mã> — Tạm dừng task',
         '/done <mã> — Ghi nội dung và báo hoàn thành',
         '/login — Chủ động xin OTP đăng nhập lại',
-        'OTP 123456 — Gửi mã OTP sau khi Worker yêu cầu',
+        'OTP 123456 — Gửi mã OTP sau khi server yêu cầu',
       ].join('\n')
     );
     return;
@@ -1047,7 +1054,7 @@ async function handleTelegramCommand(env, cfg, text) {
     try {
       const tasks = await loadTasks(ctx);
       if (!tasks.length) {
-        await tg(env, ctx.creds, 'ℹ Không có task nào đang thực hiện.');
+        await tg(ctx.creds, 'ℹ Không có task nào đang thực hiện.');
         return;
       }
       const q = Array.isArray(ctx.cfg.settings?.queue) ? ctx.cfg.settings.queue.map(Number) : [];
@@ -1058,9 +1065,9 @@ async function handleTelegramCommand(env, cfg, text) {
         const etaPart = t.eta ? ` · ETA ${t.eta}` : '';
         return `${icon} ${t.code}${qTag} — ${t.pct.toFixed(1)}% (${t.used.toFixed(2)}/${t.planned}h)${etaPart}`;
       });
-      await tg(env, ctx.creds, `📋 Trạng thái CDS (${nowVN()}):\n${lines.join('\n')}`);
+      await tg(ctx.creds, `📋 Trạng thái CDS (${nowVN()}):\n${lines.join('\n')}`);
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Lỗi /status: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Lỗi /status: ' + (e instanceof Error ? e.message : String(e)));
     }
     return;
   }
@@ -1071,22 +1078,22 @@ async function handleTelegramCommand(env, cfg, text) {
       const tasks = await loadTasks(ctx);
       const t = findTaskByQuery(tasks, startMatch[1]);
       if (!t) {
-        await tg(env, ctx.creds, `❌ Không tìm thấy task "${startMatch[1]}"`);
+        await tg(ctx.creds, `❌ Không tìm thấy task "${startMatch[1]}"`);
         return;
       }
       if (t.state === 'run') {
-        await tg(env, ctx.creds, `ℹ Task ${t.code} đang chạy rồi.`);
+        await tg(ctx.creds, `ℹ Task ${t.code} đang chạy rồi.`);
         return;
       }
       if (t.state === 'done') {
-        await tg(env, ctx.creds, `ℹ Task ${t.code} đã hoàn thành.`);
+        await tg(ctx.creds, `ℹ Task ${t.code} đã hoàn thành.`);
         return;
       }
       const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
       if (String(res) !== '1') throw new Error('CDS không xác nhận chạy task');
-      await tg(env, ctx.creds, `▶ Đã chạy task\n${taskLine(t.raw, t.used, t.planned)}`);
+      await tg(ctx.creds, `▶ Đã chạy task\n${taskLine(t.raw, t.used, t.planned)}`);
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Lỗi /start: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Lỗi /start: ' + (e instanceof Error ? e.message : String(e)));
     }
     return;
   }
@@ -1097,18 +1104,18 @@ async function handleTelegramCommand(env, cfg, text) {
       const tasks = await loadTasks(ctx);
       const t = findTaskByQuery(tasks, pauseMatch[1]);
       if (!t) {
-        await tg(env, ctx.creds, `❌ Không tìm thấy task "${pauseMatch[1]}"`);
+        await tg(ctx.creds, `❌ Không tìm thấy task "${pauseMatch[1]}"`);
         return;
       }
       if (t.state !== 'run') {
-        await tg(env, ctx.creds, `ℹ Task ${t.code} hiện không ở trạng thái đang chạy.`);
+        await tg(ctx.creds, `ℹ Task ${t.code} hiện không ở trạng thái đang chạy.`);
         return;
       }
       const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
       if (String(res) !== '1') throw new Error('CDS không xác nhận tạm dừng task');
-      await tg(env, ctx.creds, `⏸ Đã dừng task\n${taskLine(t.raw, t.used, t.planned)}`);
+      await tg(ctx.creds, `⏸ Đã dừng task\n${taskLine(t.raw, t.used, t.planned)}`);
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Lỗi /pause: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Lỗi /pause: ' + (e instanceof Error ? e.message : String(e)));
     }
     return;
   }
@@ -1119,32 +1126,32 @@ async function handleTelegramCommand(env, cfg, text) {
       const tasks = await loadTasks(ctx);
       const t = findTaskByQuery(tasks, doneMatch[1]);
       if (!t) {
-        await tg(env, ctx.creds, `❌ Không tìm thấy task "${doneMatch[1]}"`);
+        await tg(ctx.creds, `❌ Không tìm thấy task "${doneMatch[1]}"`);
         return;
       }
       if (t.state === 'done') {
-        await tg(env, ctx.creds, `ℹ Task ${t.code} đã hoàn thành rồi.`);
+        await tg(ctx.creds, `ℹ Task ${t.code} đã hoàn thành rồi.`);
         return;
       }
-      await completeTaskFlow(env, ctx, t, tasks);
+      await completeTaskFlow(store, ctx, t, tasks);
     } catch (e) {
-      await tg(env, ctx.creds, '❌ Lỗi /done: ' + (e instanceof Error ? e.message : String(e)));
+      await tg(ctx.creds, '❌ Lỗi /done: ' + (e instanceof Error ? e.message : String(e)));
     }
   }
 }
 
 async function authorizeAdmin(req, env) {
   if (!env.SYNC_KEY) {
-    return json({ ok: false, error: 'Worker chưa cấu hình secret SYNC_KEY' }, 500);
+    return json({ ok: false, error: 'Vercel chưa cấu hình biến môi trường SYNC_KEY' }, 500, req);
   }
   const auth = req.headers.get('Authorization') || '';
   const match = /^Bearer\s+(.+)$/i.exec(auth);
   if (!match) {
-    return json({ ok: false, error: 'Thiếu Bearer SYNC_KEY' }, 401);
+    return json({ ok: false, error: 'Thiếu Bearer SYNC_KEY' }, 401, req);
   }
   const valid = await verifySecret(match[1], env.SYNC_KEY);
   if (!valid) {
-    return json({ ok: false, error: 'Sai sync key' }, 401);
+    return json({ ok: false, error: 'Sai sync key' }, 401, req);
   }
   return null;
 }
@@ -1166,7 +1173,6 @@ function mergeConfig(oldCfg, incoming) {
   return {
     settings: { ...(oldCfg?.settings || {}), ...(incoming?.settings || {}) },
     credentials: mergedCreds,
-    script: typeof incoming?.script === 'string' ? incoming.script : oldCfg?.script || '',
     webhookSecret:
       typeof incoming?.webhookSecret === 'string' && incoming.webhookSecret.trim().length > 0
         ? incoming.webhookSecret.trim()
@@ -1175,141 +1181,134 @@ function mergeConfig(oldCfg, incoming) {
   };
 }
 
-export default {
-  async fetch(req, env) {
-    try {
-      const u = new URL(req.url);
+function normalizePath(pathname) {
+  const p = String(pathname || '/').replace(/\/+$/, '') || '/';
+  if (p.startsWith('/api/')) return p.slice(4);
+  return p;
+}
 
-      if (u.pathname === '/health') {
-        return json({ ok: true, service: 'cds-task-worker', version: WORKER_VERSION });
-      }
+export async function handleHttpRequest(req, env, store) {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: buildCorsHeaders(req) });
+  }
 
-      if (u.pathname === '/admin/status' && req.method === 'GET') {
-        const deny = await authorizeAdmin(req, env);
-        if (deny) return deny;
-        const cfg = await readJsonKV(env, 'config', {});
-        const creds = resolveCreds(env, cfg);
-        const [token, storedUid, loginState, lastCheck] = await Promise.all([
-          env.STATE.get('cdsToken'),
-          env.STATE.get('cdsUserId'),
-          readJsonKV(env, 'loginState', null),
-          readJsonKV(env, 'lastCheck', null),
-        ]);
-        const queue = Array.isArray(cfg.settings?.queue) ? cfg.settings.queue : [];
-        return json({
+  try {
+    const u = new URL(req.url);
+    const route = normalizePath(u.pathname);
+
+    if (route === '/health' && req.method === 'GET') {
+      return json({ ok: true, service: SERVICE_NAME, version: SERVER_VERSION }, 200, req);
+    }
+
+    if (route === '/admin/status' && req.method === 'GET') {
+      const deny = await authorizeAdmin(req, env);
+      if (deny) return deny;
+      const cfg = await readJsonStore(store, 'config', {});
+      const creds = resolveCreds(env, cfg);
+      const [token, storedUid, loginState, lastCheck] = await Promise.all([
+        store.get('cdsToken'),
+        store.get('cdsUserId'),
+        readJsonStore(store, 'loginState', null),
+        readJsonStore(store, 'lastCheck', null),
+      ]);
+      const queue = Array.isArray(cfg.settings?.queue) ? cfg.settings.queue : [];
+      return json(
+        {
           ok: true,
-          version: WORKER_VERSION,
+          service: SERVICE_NAME,
+          version: SERVER_VERSION,
           hasToken: Boolean(token || env.CDS_TOKEN),
           hasUserId: Boolean(storedUid || creds.userId),
           hasCredentials: Boolean(creds.username && creds.password),
           hasTelegram: Boolean(creds.telegramToken && creds.telegramChatId),
           hasWebhookSecret: Boolean(creds.webhookSecret),
-          usingRelay: resolveApiBase(env, cfg) !== API,
+          blobConfigured: Boolean(store.isPersistent?.()),
+          scheduleCadence: SCHEDULE_CADENCE,
           loginStage: loginState?.stage || 'idle',
           autoDone: Boolean(cfg.settings?.autoDone),
           closeOnEndDate: Boolean(cfg.settings?.closeOnEndDate),
           queueCount: queue.length,
           lastCheck,
           configUpdatedAt: cfg.updatedAt || null,
-        });
-      }
-
-      if (u.pathname === '/admin/config' && req.method === 'POST') {
-        const deny = await authorizeAdmin(req, env);
-        if (deny) return deny;
-        const body = await req.json();
-        const oldCfg = await readJsonKV(env, 'config', {});
-        const merged = mergeConfig(oldCfg, body);
-        await env.STATE.put('config', JSON.stringify(merged));
-
-        let sessionSaved = false;
-        if (body?.session?.token) {
-          await env.STATE.put('cdsToken', String(body.session.token));
-          if (body.session.userId) {
-            await env.STATE.put('cdsUserId', String(body.session.userId));
-          }
-          await env.STATE.delete('loginState');
-          await env.STATE.delete('loginCooldown');
-          sessionSaved = true;
-        }
-        logInfo('admin config updated', { sessionSaved });
-        return json({ ok: true, saved: true, sessionSaved });
-      }
-
-      if (u.pathname === '/admin/session' && req.method === 'POST') {
-        const deny = await authorizeAdmin(req, env);
-        if (deny) return deny;
-        const body = await req.json();
-        if (!body?.token) {
-          return json({ ok: false, error: 'Thiếu token' }, 400);
-        }
-        await env.STATE.put('cdsToken', String(body.token));
-        if (body.userId) {
-          await env.STATE.put('cdsUserId', String(body.userId));
-        }
-        await env.STATE.delete('loginState');
-        await env.STATE.delete('loginCooldown');
-        await env.STATE.delete('lastErrorAlert');
-        logInfo('admin session synced', { hasUserId: Boolean(body.userId) });
-        return json({ ok: true, saved: true });
-      }
-
-      if (u.pathname === '/telegram' && req.method === 'POST') {
-        const cfg = await readJsonKV(env, 'config', {});
-        const creds = resolveCreds(env, cfg);
-
-        if (creds.webhookSecret) {
-          const headerSecret = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-          const okSecret = await verifySecret(headerSecret, creds.webhookSecret);
-          if (!okSecret) {
-            return json({ ok: false, error: 'Unauthorized webhook' }, 401);
-          }
-        }
-
-        const body = await req.json();
-        const msg = body?.message || {};
-        if (!creds.telegramChatId || String(msg.chat?.id) !== String(creds.telegramChatId)) {
-          return json({ ok: true, ignored: true });
-        }
-
-        await handleTelegramCommand(env, cfg, msg.text || '');
-        return json({ ok: true });
-      }
-
-      return json({ ok: false, error: 'Not found' }, 404);
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      logError('unhandled fetch error', { error });
-      return json({ ok: false, error: 'Internal error' }, 500);
+        },
+        200,
+        req
+      );
     }
-  },
 
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          await check(env);
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          const cfg = await readJsonKV(env, 'config', {});
-          const creds = resolveCreds(env, cfg);
-          logError('scheduled check failed', { error: errMsg });
+    if (route === '/admin/config' && req.method === 'POST') {
+      const deny = await authorizeAdmin(req, env);
+      if (deny) return deny;
+      const body = await req.json();
+      const oldCfg = await readJsonStore(store, 'config', {});
+      const merged = mergeConfig(oldCfg, body);
+      await store.put('config', JSON.stringify(merged));
 
-          if (/hết hạn|Chưa có CDS_TOKEN/.test(errMsg)) {
-            try {
-              const res = await startLogin(env, cfg, { force: false });
-              if (res?.skipped) {
-                logInfo('startLogin skipped', { reason: res.reason });
-              }
-            } catch (loginErr) {
-              const msg = loginErr instanceof Error ? loginErr.message : String(loginErr);
-              await tgErrorWithCooldown(env, creds, '❌ Không mở được đăng nhập CDS: ' + msg);
-            }
-          } else {
-            await tgErrorWithCooldown(env, creds, '❌ CDS Worker: ' + errMsg);
-          }
+      let sessionSaved = false;
+      if (body?.session?.token) {
+        await store.put('cdsToken', String(body.session.token));
+        if (body.session.userId) {
+          await store.put('cdsUserId', String(body.session.userId));
         }
-      })()
-    );
-  },
-};
+        await store.delete('loginState');
+        await store.delete('loginCooldown');
+        sessionSaved = true;
+      }
+      logInfo('admin config updated', { sessionSaved });
+      return json({ ok: true, saved: true, sessionSaved }, 200, req);
+    }
+
+    if (route === '/admin/session' && req.method === 'POST') {
+      const deny = await authorizeAdmin(req, env);
+      if (deny) return deny;
+      const body = await req.json();
+      if (!body?.token) {
+        return json({ ok: false, error: 'Thiếu token' }, 400, req);
+      }
+      await store.put('cdsToken', String(body.token));
+      if (body.userId) {
+        await store.put('cdsUserId', String(body.userId));
+      }
+      await store.delete('loginState');
+      await store.delete('loginCooldown');
+      await store.delete('lastErrorAlert');
+      logInfo('admin session synced', { hasUserId: Boolean(body.userId) });
+      return json({ ok: true, saved: true }, 200, req);
+    }
+
+    if (route === '/admin/check' && req.method === 'POST') {
+      const deny = await authorizeAdmin(req, env);
+      if (deny) return deny;
+      const res = await runScheduledCheck(env, store);
+      return json(res, res.ok ? 200 : 500, req);
+    }
+
+    if (route === '/telegram' && req.method === 'POST') {
+      const cfg = await readJsonStore(store, 'config', {});
+      const creds = resolveCreds(env, cfg);
+
+      if (creds.webhookSecret) {
+        const headerSecret = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+        const okSecret = await verifySecret(headerSecret, creds.webhookSecret);
+        if (!okSecret) {
+          return json({ ok: false, error: 'Unauthorized webhook' }, 401, req);
+        }
+      }
+
+      const body = await req.json();
+      const msg = body?.message || {};
+      if (!creds.telegramChatId || String(msg.chat?.id) !== String(creds.telegramChatId)) {
+        return json({ ok: true, ignored: true }, 200, req);
+      }
+
+      await handleTelegramCommand(env, store, cfg, msg.text || '');
+      return json({ ok: true }, 200, req);
+    }
+
+    return json({ ok: false, error: 'Not found' }, 404, req);
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    logError('unhandled fetch error', { error });
+    return json({ ok: false, error: 'Internal error' }, 500, req);
+  }
+}

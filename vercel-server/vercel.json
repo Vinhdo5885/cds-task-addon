@@ -1,0 +1,27 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "fluid": true,
+  "regions": ["sin1"],
+  "functions": {
+    "api/cron.js": {
+      "experimentalTriggers": [
+        { "type": "schedule/v1beta" }
+      ]
+    }
+  },
+  "schedules": {
+    "cds-task-check": {
+      "schedule": "*/15 * * * *",
+      "timezone": "Asia/Ho_Chi_Minh",
+      "function": "api/cron"
+    }
+  },
+  "rewrites": [
+    { "source": "/health", "destination": "/api/health" },
+    { "source": "/admin/status", "destination": "/api/admin/status" },
+    { "source": "/admin/config", "destination": "/api/admin/config" },
+    { "source": "/admin/session", "destination": "/api/admin/session" },
+    { "source": "/admin/check", "destination": "/api/admin/check" },
+    { "source": "/telegram", "destination": "/api/telegram" }
+  ]
+}
