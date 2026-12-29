@@ -20,7 +20,7 @@ jobs:
           fi
           mkdir -p dist
           for B in Chrome Edge CocCoc; do
-            zip -r "dist/CDS-Task-$B.zip" manifest.json panel.html panel.css panel.js background.js content.js logo.png icons
+            zip -r "dist/CDS-Task-$B.zip" manifest.json panel.html panel.css panel.js background.js content.js cas-helper.js logo.png icons
           done
           ls -l dist
           unzip -l dist/CDS-Task-Chrome.zip

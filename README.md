@@ -1,6 +1,6 @@
-# CDS Task — Editor Script 0.12-test
+# CDS Task 0.12-test
 
-Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, cảnh báo Telegram, tự hoàn thành theo %, editor script như Tampermonkey và đồng bộ Cloudflare Worker chạy 24/7.
+Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, cảnh báo Telegram, tự hoàn thành theo %, tiện ích đăng nhập CAS và đồng bộ Cloudflare Worker + Vercel Relay chạy 24/7.
 
 ## Điểm mới ở 0.12-test
 
@@ -11,13 +11,13 @@ Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, cảnh báo Tel
 - **Tự quét & tự chạy task mới khi rảnh:** báo Telegram khi có task mới được giao (`notifyNewTasks`, mặc định bật) và tùy chọn **Tự chạy task mới được giao khi không có task nào đang chạy** (`autoStartNew`, ưu tiên hàng đợi đã tick trước).
 - **Khắc phục lỗi Cloudflare `HTTP 530 / error 1016` bằng Vercel Relay (`vercel-relay/`):** hỗ trợ chuyển tiếp lời gọi `api_cds.hcmict.io` qua Vercel Functions (zero-dependency Node.js) có xác thực hằng thời gian `X-Relay-Key`.
 - **Bền vững với giới hạn 10 req/s & CAS OTP:** retry tự động HTTP `429`, chuẩn hóa Unicode NFC cho `GetTaskLog`, tự đồng bộ `cdsToken` ngay khi đăng nhập `cds.hcmict.io` (không cần F5), giữ lại token `execution` mới nếu nhập nhầm OTP, khung giờ yên tĩnh `21:00–07:00` và cooldown chống spam OTP/lỗi.
+- **Giao diện gọn 2 tab (`Task` + `Cloudflare`), phân màu theo trạng thái:** bỏ tab `Script` và bỏ quyền `userScripts` (không cần bật *"Cho phép user script"*); tích hợp sẵn **tự điền Email VNPT** và **tự focus ô OTP** trên trang CAS (`cas-helper.js`). Task đã hoàn thành hiển thị màu xanh lá ngọc `✓ Hoàn thành` + nút `✓ Đã xong` (tự xếp xuống dưới), task đang chạy màu xanh dương (thanh tiến độ vàng khi ≥80%, đỏ khi ≥95%), tạm dừng màu vàng cam, chưa bắt đầu màu tím nhạt.
 - **Bảo mật & UI:** xác thực hằng thời gian `SYNC_KEY`, bảo vệ webhook Telegram bằng `secret_token`, thanh thông báo dùng chung trên mọi tab, bảng trạng thái Worker chi tiết (`/admin/status`), và bộ logo/icon CDS Task mới.
 
-## 3 tab chính
+## 2 tab chính
 
-- **Task:** danh sách task đang thực hiện, nút Chạy/Dừng từng task, tick đưa vào hàng đợi theo thứ tự (có `↑`/`↓`), ghi chú riêng (`✎`), ETA chạm ngưỡng, nút **Gỡ khóa đóng** nếu cần.
-- **Script:** editor script như Tampermonkey, lưu/bật/tắt/khôi phục gốc, chạy trên `cds.hcmict.io` và `id.vnpt.com.vn`. Trình duyệt có thể yêu cầu bật *Cho phép user script* trong chi tiết addon.
-- **Cloudflare:** đồng bộ cấu hình/hàng đợi/script/phiên CDS lên Worker riêng, kiểm tra trạng thái Worker chi tiết (`/admin/status`), đẩy phiên CDS thủ công và đặt webhook Telegram kèm `secret_token`.
+- **Task:** danh sách task đang thực hiện & đã xong (phân màu rõ theo trạng thái, bộ lọc `Tất cả / Đang chạy / Hàng đợi / Đã xong`), nút Chạy/Dừng từng task, tick đưa vào hàng đợi theo thứ tự (có `↑`/`↓`), ghi chú riêng (`✎`), ETA chạm ngưỡng, nút **Gỡ khóa đóng**.
+- **Cloudflare:** đồng bộ cấu hình/hàng đợi/phiên CDS lên Worker riêng, kiểm tra trạng thái Worker chi tiết (`/admin/status`), đẩy phiên CDS thủ công và đặt webhook Telegram kèm `secret_token`.
 
 ## Tải addon
 

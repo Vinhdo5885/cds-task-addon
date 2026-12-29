@@ -1,13 +1,5 @@
 const $ = (id) => document.getElementById(id);
 
-const DEFAULT_SCRIPT = `// CDS Task user script
-// Chạy trên cds.hcmict.io và id.vnpt.com.vn
-(() => {
-  console.log('[CDS Task] user script đang chạy:', location.href);
-  window.__CDS_TASK_USER_SCRIPT__ = true;
-})();
-`;
-
 let lastTasks = [];
 let queueState = [];
 let taskNotesState = {};
@@ -17,6 +9,8 @@ let dirtyCloud = false;
 let lastWorkerStatus = null;
 let hasCdsSession = false;
 let toastTimer = null;
+
+const STATE_ORDER = { run: 0, pause: 1, new: 2, done: 3 };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, (c) => (
@@ -80,13 +74,6 @@ function updateHealthBar() {
   if (tgBadge) tgBadge.hidden = !lastWorkerStatus?.hasTelegram;
 }
 
-function updateScriptBadge(enabled) {
-  const badge = $('scriptBadge');
-  if (!badge) return;
-  badge.textContent = enabled ? 'Đang bật' : 'Đang tắt';
-  badge.className = `scriptBadge ${enabled ? 'ok' : 'off'}`;
-}
-
 function setDirty(flag) {
   dirtyCloud = flag;
   const banner = $('dirtyBanner');
@@ -106,17 +93,18 @@ function updateModeBadge() {
       : 'CHẾ ĐỘ LOCAL TRÌNH DUYỆT';
 }
 
-function pctToneClass(pct) {
-  if (pct >= 95) return 'hot';
-  if (pct >= 80) return 'warn';
+function barToneClass(task) {
+  if (task.state === 'done') return 'done';
+  if (task.pct >= 95) return 'hot';
+  if (task.pct >= 80) return 'warn';
   return '';
 }
 
-function lines() {
-  $('scriptLines').textContent = $('script')
-    .value.split('\n')
-    .map((_, i) => i + 1)
-    .join('\n');
+function stateBadge(state) {
+  if (state === 'run') return { cls: 'run', label: '▶ Đang chạy' };
+  if (state === 'done') return { cls: 'done', label: '✓ Hoàn thành' };
+  if (state === 'new') return { cls: 'new', label: '🆕 Chưa bắt đầu' };
+  return { cls: 'pause', label: '⏸ Tạm dừng' };
 }
 
 function settings() {
@@ -128,6 +116,8 @@ function settings() {
     autoNext: $('autoNext').checked,
     autoStartNew: $('autoStartNew').checked,
     notifyNewTasks: $('notifyNewTasks').checked,
+    casAutoFillEmail: $('casAutoFillEmail').checked,
+    casAutoFocusOtp: $('casAutoFocusOtp').checked,
     queue: queueState,
     taskNotes: taskNotesState,
     percent: Math.min(100, Math.max(1, Number($('percent').value) || 99)),
@@ -155,6 +145,16 @@ async function saveLocalSettings(markDirty = false) {
   return v;
 }
 
+function pickSummaryTask(tasks) {
+  if (!tasks.length) return null;
+  return (
+    tasks.find((y) => y.state === 'run') ||
+    tasks.find((y) => y.state === 'pause') ||
+    tasks.find((y) => y.state === 'new') ||
+    tasks[0]
+  );
+}
+
 function log(x, toastKind = null) {
   const text = typeof x === 'string' ? x : JSON.stringify(x, null, 2);
   $('log').textContent = text;
@@ -167,22 +167,25 @@ function log(x, toastKind = null) {
     if (Array.isArray(x.tasks)) {
       hasCdsSession = true;
       updateHealthBar();
-      const top = x.tasks.find((y) => y.running) || x.tasks[0];
+      const top = pickSummaryTask(x.tasks);
+      const summary = $('taskSummary');
       if (top) {
+        const badge = stateBadge(top.state);
         $('taskTitle').textContent = 'Task ' + top.code;
-        const stLabel = top.running ? 'Đang chạy' : top.state === 'done' ? 'Hoàn thành' : 'Tạm dừng';
         const etaLabel = top.eta ? ` · ETA ${top.eta}` : '';
-        $('taskMeta').textContent = `${stLabel} · ${top.used.toFixed(2)}/${top.planned} giờ${etaLabel}`;
+        $('taskMeta').textContent = `${badge.label} · ${top.used.toFixed(2)}/${top.planned} giờ${etaLabel}`;
         $('taskPct').textContent = top.pct + '%';
         const bar = $('taskBar');
         bar.style.width = Math.min(100, top.pct) + '%';
-        bar.className = pctToneClass(top.pct);
+        bar.className = barToneClass(top);
+        if (summary) summary.className = `summary state-${top.state}`;
       } else {
         $('taskTitle').textContent = 'Không có task đang làm';
         $('taskMeta').textContent = 'Chưa có task phù hợp trong danh sách';
         $('taskPct').textContent = '—';
         $('taskBar').style.width = '0%';
         $('taskBar').className = '';
+        if (summary) summary.className = 'summary';
       }
       renderTasks(x.tasks);
     }
@@ -204,11 +207,13 @@ function log(x, toastKind = null) {
 function updateFilterCounts() {
   const allCount = lastTasks.length;
   const runCount = lastTasks.filter((t) => t.state === 'run').length;
-  const queueCount = lastTasks.filter((t) => queueState.includes(t.id)).length;
+  const queueCount = lastTasks.filter((t) => queueState.includes(t.id) && t.state !== 'done').length;
+  const doneCount = lastTasks.filter((t) => t.state === 'done').length;
   const labels = {
     all: `Tất cả (${allCount})`,
     run: `Đang chạy (${runCount})`,
     queue: `Hàng đợi (${queueCount})`,
+    done: `Đã xong (${doneCount})`,
   };
   document.querySelectorAll('#taskFilters .filterBtn').forEach((btn) => {
     const key = btn.dataset.filter;
@@ -218,59 +223,64 @@ function updateFilterCounts() {
 }
 
 function renderTasks(tasks) {
-  lastTasks = tasks || [];
+  lastTasks = (tasks || []).slice().sort((a, b) => {
+    const oa = STATE_ORDER[a.state] ?? 9;
+    const ob = STATE_ORDER[b.state] ?? 9;
+    if (oa !== ob) return oa - ob;
+    return Number(b.id) - Number(a.id);
+  });
   updateFilterCounts();
   const q = queueState;
   const filtered = lastTasks.filter((t) => {
     if (activeFilter === 'run') return t.state === 'run';
-    if (activeFilter === 'queue') return q.includes(t.id);
+    if (activeFilter === 'queue') return q.includes(t.id) && t.state !== 'done';
+    if (activeFilter === 'done') return t.state === 'done';
     return true;
   });
 
   const html = filtered
     .map((t) => {
-      const i = q.indexOf(t.id);
-      const st =
-        t.state === 'run'
-          ? 'Đang chạy'
-          : t.state === 'done'
-            ? 'Hoàn thành'
-            : t.state === 'new'
-              ? 'Chưa bắt đầu'
-              : 'Tạm dừng';
+      const isDone = t.state === 'done';
+      const i = isDone ? -1 : q.indexOf(t.id);
+      const badge = stateBadge(t.state);
       const endPart = t.scheduleEnd ? ` · Hạn ${esc(t.scheduleEnd)}` : '';
-      const etaPart = t.eta ? `<br><span class="eta">Dự kiến chạm ngưỡng: ${esc(t.eta)}</span>` : '';
+      const etaPart = !isDone && t.eta ? `<br><span class="eta">Dự kiến chạm ngưỡng: ${esc(t.eta)}</span>` : '';
       const hasNote = Boolean((taskNotesState[String(t.id)] || '').trim());
       const noteOpen = openNoteIds.has(t.id);
       const noteValue = esc(taskNotesState[String(t.id)] || '');
-      const tone = pctToneClass(t.pct);
+      const tone = barToneClass(t);
       const moveButtons =
         i >= 0
           ? `<button class="miniBtn" data-up="${t.id}" title="Đẩy lên" ${i === 0 ? 'disabled' : ''}>↑</button>
              <button class="miniBtn" data-down="${t.id}" title="Đẩy xuống" ${i === q.length - 1 ? 'disabled' : ''}>↓</button>`
           : '';
-      const toggleClass = t.state === 'run' ? 'btnPause' : 'btnStart';
+      const actionBtn = isDone
+        ? `<button class="btnDone" disabled>✓ Đã xong</button>`
+        : `<button class="${t.state === 'run' ? 'btnPause' : 'btnStart'}" data-toggle="${t.id}">${t.state === 'run' ? 'Dừng' : 'Chạy'}</button>`;
 
-      return `<div class="taskCard">
+      return `<div class="taskCard state-${t.state}">
         <div class="taskRow">
-          <input type="checkbox" data-q="${t.id}" ${i >= 0 ? 'checked' : ''} aria-label="Đưa vào hàng đợi">
+          <input type="checkbox" data-q="${t.id}" ${i >= 0 ? 'checked' : ''} ${isDone ? 'disabled' : ''} aria-label="Đưa vào hàng đợi">
           <div>
-            <strong>${esc(t.code)} ${i >= 0 ? `<span class="q">#${i + 1}</span>` : ''}</strong>
+            <div class="taskTitleRow">
+              <strong>${esc(t.code)} ${i >= 0 ? `<span class="q">#${i + 1}</span>` : ''}</strong>
+              <span class="statusTag ${badge.cls}">${badge.label}</span>
+            </div>
             <span>${esc(t.name || '')}</span><br>
-            <span>${st} · ${t.pct}% · ${t.used.toFixed(2)}/${t.planned} giờ${endPart}</span>
+            <span>${t.pct}% · ${t.used.toFixed(2)}/${t.planned} giờ${endPart}</span>
             ${etaPart}
             <div class="miniProgress"><i class="${tone}" style="width:${Math.min(100, Math.max(0, t.pct))}%"></i></div>
           </div>
           <div class="taskActions">
-            <button class="${toggleClass}" data-toggle="${t.id}">${t.state === 'run' ? 'Dừng' : 'Chạy'}</button>
+            ${actionBtn}
             <div class="miniRow">
               ${moveButtons}
-              <button class="miniBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng">${hasNote ? '✎*' : '✎'}</button>
+              ${!isDone ? `<button class="miniBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng">${hasNote ? '✎*' : '✎'}</button>` : ''}
             </div>
           </div>
         </div>
         ${
-          noteOpen
+          !isDone && noteOpen
             ? `<div class="noteEditor">
                 <textarea data-note-input="${t.id}" placeholder="Ghi chú riêng cho ${esc(t.code)} (để trống sẽ dùng nội dung mặc định)">${noteValue}</textarea>
                 <div class="row">
@@ -288,7 +298,9 @@ function renderTasks(tasks) {
       ? 'Không có task nào đang chạy.'
       : activeFilter === 'queue'
         ? 'Chưa có task nào trong hàng đợi.'
-        : 'Chưa có task đang làm.';
+        : activeFilter === 'done'
+          ? 'Chưa có task nào đã hoàn thành.'
+          : 'Chưa có task đang làm.';
   $('taskList').innerHTML = html || `<p class="note">${emptyMsg}</p>`;
 
   document.querySelectorAll('[data-q]').forEach((checkbox) => {
@@ -439,7 +451,6 @@ async function syncToCloud(options = {}) {
       telegramToken: v.tgToken,
       telegramChatId: v.tgChat,
     },
-    script: $('script').value,
   };
 
   if (includeWebhookSecret) {
@@ -451,8 +462,6 @@ async function syncToCloud(options = {}) {
       userId: session.userId || v.cdsUserId || '',
     };
   }
-
-  await chrome.storage.local.set({ script: $('script').value });
 
   try {
     const r = await fetch(`${v.workerUrl}/admin/config`, {
@@ -570,7 +579,7 @@ async function testWorker(silent = false) {
 }
 
 async function load() {
-  const s = await chrome.storage.local.get(['settings', 'script', 'scriptEnabled', 'lastCloudSyncAt']);
+  const s = await chrome.storage.local.get(['settings', 'lastCloudSyncAt']);
   const v = s.settings || {};
   $('runMode').value = v.runMode === 'worker' ? 'worker' : 'local';
   $('autoSyncToken').checked = v.autoSyncToken !== false;
@@ -579,6 +588,8 @@ async function load() {
   $('autoNext').checked = Boolean(v.autoNext);
   $('autoStartNew').checked = Boolean(v.autoStartNew);
   $('notifyNewTasks').checked = v.notifyNewTasks !== false;
+  $('casAutoFillEmail').checked = v.casAutoFillEmail !== false;
+  $('casAutoFocusOtp').checked = v.casAutoFocusOtp !== false;
   queueState = Array.isArray(v.queue) ? v.queue.map(Number) : [];
   taskNotesState = v.taskNotes && typeof v.taskNotes === 'object' ? { ...v.taskNotes } : {};
   $('percent').value = v.percent || 99;
@@ -594,13 +605,10 @@ async function load() {
   $('workerUrl').value = v.workerUrl || '';
   $('syncKey').value = v.syncKey || '';
   $('cdsApiBase').value = v.cdsApiBase || '';
-  $('script').value = s.script || DEFAULT_SCRIPT;
   if (s.lastCloudSyncAt) {
     $('cloudMeta').textContent = 'Đồng bộ gần nhất: ' + new Date(s.lastCloudSyncAt).toLocaleString('vi-VN');
   }
-  updateScriptBadge(Boolean(s.scriptEnabled));
   updateModeBadge();
-  lines();
   await getCurrentSession();
   updateHealthBar();
   if (v.workerUrl && v.syncKey) {
@@ -751,40 +759,6 @@ $('clearLocks').onclick = async () => {
     showToast('Lỗi gỡ khóa: ' + e.message, 'err');
   }
 };
-
-$('saveScript').onclick = async () => {
-  await chrome.storage.local.set({ script: $('script').value, scriptEnabled: true });
-  const res = await chrome.runtime.sendMessage({ type: 'REGISTER_SCRIPT' });
-  updateScriptBadge(Boolean(res?.ok && res?.enabled));
-  log(res, res?.ok ? 'ok' : 'err');
-};
-
-$('disableScript').onclick = async () => {
-  await chrome.storage.local.set({ scriptEnabled: false });
-  const res = await chrome.runtime.sendMessage({ type: 'UNREGISTER_SCRIPT' });
-  updateScriptBadge(false);
-  log(res, res?.ok ? 'ok' : 'err');
-};
-
-$('resetScript').onclick = () => {
-  $('script').value = DEFAULT_SCRIPT;
-  lines();
-  showToast('Đã khôi phục script gốc (chưa lưu).', 'info');
-};
-
-$('copyScript').onclick = async () => {
-  await navigator.clipboard.writeText($('script').value);
-  const btn = $('copyScript');
-  btn.textContent = 'Đã copy';
-  setTimeout(() => {
-    btn.textContent = 'Copy';
-  }, 1500);
-};
-
-$('script').addEventListener('input', lines);
-$('script').addEventListener('scroll', () => {
-  $('scriptLines').scrollTop = $('script').scrollTop;
-});
 
 $('syncCloud').onclick = async () => {
   const btn = $('syncCloud');

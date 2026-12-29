@@ -16,12 +16,10 @@ chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() =>
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
-  registerScript().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
-  registerScript().catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -622,34 +620,6 @@ async function pushSessionToWorker(session, options = {}) {
   }
 }
 
-async function registerScript() {
-  const { script = '', scriptEnabled } = await chrome.storage.local.get(['script', 'scriptEnabled']);
-  if (!scriptEnabled) return { ok: true, enabled: false };
-  if (!chrome.userScripts) {
-    return { ok: false, error: 'Trình duyệt chưa hỗ trợ userScripts' };
-  }
-  try {
-    const old = await chrome.userScripts.getScripts({ ids: ['cds-user-script'] });
-    const def = {
-      id: 'cds-user-script',
-      matches: ['https://cds.hcmict.io/*', 'https://id.vnpt.com.vn/*'],
-      js: [{ code: script }],
-      runAt: 'document_idle',
-    };
-    if (old.length) {
-      await chrome.userScripts.update([def]);
-    } else {
-      await chrome.userScripts.register([def]);
-    }
-    return { ok: true, enabled: true };
-  } catch (e) {
-    return {
-      ok: false,
-      error: e.message + ' — bật Cho phép user script trong chi tiết addon',
-    };
-  }
-}
-
 chrome.runtime.onMessage.addListener((m, sender, send) => {
   (async () => {
     if (m.type === 'CDS_SESSION') {
@@ -681,15 +651,6 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
     } else if (m.type === 'CLEAR_LOCKS') {
       await chrome.storage.local.set({ doneLocks: {}, pausedLocks: {} });
       send({ ok: true });
-    } else if (m.type === 'REGISTER_SCRIPT') {
-      send(await registerScript());
-    } else if (m.type === 'UNREGISTER_SCRIPT') {
-      try {
-        await chrome.userScripts?.unregister({ ids: ['cds-user-script'] });
-      } catch {
-        // Ignore if not registered.
-      }
-      send({ ok: true, enabled: false });
     } else {
       send({ ok: false, error: 'Lệnh không hợp lệ' });
     }

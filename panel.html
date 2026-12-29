@@ -28,13 +28,12 @@
 
     <nav>
       <button data-tab="task" class="on">Task</button>
-      <button data-tab="script">Script</button>
       <button data-tab="cloud">Cloudflare</button>
     </nav>
 
     <main>
       <section id="tab-task" class="on">
-        <div class="summary">
+        <div class="summary" id="taskSummary">
           <div>
             <small id="modeBadge">CHẾ ĐỘ LOCAL</small>
             <strong id="taskTitle">Chưa tải task</strong>
@@ -70,6 +69,7 @@
           <button type="button" class="filterBtn on" data-filter="all">Tất cả (0)</button>
           <button type="button" class="filterBtn" data-filter="run">Đang chạy (0)</button>
           <button type="button" class="filterBtn" data-filter="queue">Hàng đợi (0)</button>
+          <button type="button" class="filterBtn" data-filter="done">Đã xong (0)</button>
         </div>
 
         <div id="taskList"></div>
@@ -78,27 +78,6 @@
           <summary>Nhật ký kỹ thuật (JSON)</summary>
           <pre id="log"></pre>
         </details>
-      </section>
-
-      <section id="tab-script">
-        <div class="editorHead">
-          <div class="editorTitle">
-            <strong>user-script.js</strong>
-            <span>CDS + CAS</span>
-            <span id="scriptBadge" class="scriptBadge off">Đang tắt</span>
-          </div>
-          <button id="copyScript">Copy</button>
-        </div>
-        <div class="editor">
-          <pre id="scriptLines">1</pre>
-          <textarea id="script" spellcheck="false"></textarea>
-        </div>
-        <p class="note">Cần bật <b>Cho phép user script</b> trong chi tiết addon nếu trình duyệt yêu cầu.</p>
-        <div class="row">
-          <button id="saveScript" class="primary">Lưu + bật script</button>
-          <button id="disableScript">Tắt script</button>
-          <button id="resetScript">Khôi phục gốc</button>
-        </div>
       </section>
 
       <section id="tab-cloud">
@@ -176,6 +155,16 @@
         </div>
       </label>
       <label>CDS User ID<input id="cdsUserId" inputmode="numeric" placeholder="Tự lấy khi đăng nhập CDS"></label>
+      <label class="switch">
+        <input id="casAutoFillEmail" type="checkbox" checked>
+        <span></span>
+        Tự điền Email VNPT trên form đăng nhập CAS
+      </label>
+      <label class="switch">
+        <input id="casAutoFocusOtp" type="checkbox" checked>
+        <span></span>
+        Tự focus ô nhập OTP trên form CAS
+      </label>
     </div>
 
     <div class="card" id="cardTelegram">

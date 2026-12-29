@@ -178,7 +178,7 @@ code {
 
 nav {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   gap: 6px;
   padding: 5px;
   background: #151f32cc;
@@ -199,7 +199,7 @@ button {
 }
 
 button:disabled {
-  opacity: 0.55;
+  opacity: 0.65;
   cursor: not-allowed;
 }
 
@@ -241,6 +241,19 @@ section.on {
   margin-bottom: 11px;
   backdrop-filter: blur(20px);
   box-shadow: 0 14px 35px #0006;
+}
+
+.summary.state-done {
+  border-color: #34d39955;
+  background: linear-gradient(145deg, #0d2b24e8, #0b1f1ccc);
+}
+
+.summary.state-done > b {
+  color: #34d399;
+}
+
+.summary.state-run {
+  border-color: #35d9ff55;
 }
 
 .cardHead {
@@ -304,6 +317,11 @@ section.on {
   transition: width 0.3s;
 }
 
+.progress i.done,
+.miniProgress i.done {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+
 .progress i.warn,
 .miniProgress i.warn {
   background: linear-gradient(90deg, #f59e0b, #fb923c);
@@ -315,19 +333,20 @@ section.on {
 }
 
 .filters {
-  display: flex;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
   margin: 10px 0 6px;
 }
 
 .filterBtn {
-  flex: 1;
-  padding: 5px 8px;
-  font-size: 11.5px;
+  padding: 5px 4px;
+  font-size: 10.5px;
   border-radius: 999px;
   border-color: #ffffff1f;
   background: #101827cc;
   color: #a9bcd4;
+  white-space: nowrap;
 }
 
 .filterBtn.on {
@@ -513,79 +532,6 @@ pre#log {
   margin: 8px 0;
 }
 
-.editorHead {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: #101827;
-  border: 1px solid #ffffff22;
-  border-bottom: 0;
-  border-radius: 16px 16px 0 0;
-  padding: 9px 12px;
-}
-
-.editorTitle {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.editorHead span {
-  color: #8496ad;
-  font-size: 12px;
-}
-
-.scriptBadge {
-  font-size: 10.5px !important;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-}
-
-.scriptBadge.ok {
-  background: #0d2b24;
-  color: #6ee7b7 !important;
-  border: 1px solid #34d39966;
-}
-
-.scriptBadge.off {
-  background: #1e293b;
-  color: #94a3b8 !important;
-  border: 1px solid #ffffff22;
-}
-
-.editor {
-  display: grid;
-  grid-template-columns: 42px 1fr;
-  height: 52vh;
-  background: #070b14;
-  border: 1px solid #ffffff22;
-  border-radius: 0 0 16px 16px;
-  overflow: hidden;
-}
-
-#scriptLines {
-  margin: 0;
-  padding: 12px 8px;
-  text-align: right;
-  color: #5f7189;
-  font: 12px/1.55 Consolas, monospace;
-  overflow: hidden;
-  border-right: 1px solid #ffffff14;
-}
-
-#script {
-  height: 100%;
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  font: 12px/1.55 Consolas, monospace;
-  white-space: pre;
-  resize: none;
-}
-
 .gear {
   width: 38px;
   height: 38px;
@@ -631,6 +577,63 @@ pre#log {
   margin: 8px 0;
 }
 
+.taskCard.state-done {
+  background: linear-gradient(145deg, #0b241ecc, #0a1b19cc);
+  border-color: #34d39955;
+}
+
+.taskCard.state-run {
+  border-color: #35d9ff66;
+}
+
+.taskCard.state-pause {
+  border-color: #f59e0b44;
+}
+
+.taskCard.state-new {
+  border-color: #818cf844;
+}
+
+.taskTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.statusTag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.statusTag.done {
+  background: #064e3b;
+  color: #6ee7b7;
+  border: 1px solid #34d39966;
+}
+
+.statusTag.run {
+  background: #0c3b55;
+  color: #7dd3fc;
+  border: 1px solid #35d9ff66;
+}
+
+.statusTag.pause {
+  background: #3b2608;
+  color: #fcd34d;
+  border: 1px solid #f59e0b66;
+}
+
+.statusTag.new {
+  background: #1e1b4b;
+  color: #c7d2fe;
+  border: 1px solid #818cf866;
+}
+
 .taskRow {
   display: grid;
   grid-template-columns: auto 1fr auto;
@@ -639,7 +642,6 @@ pre#log {
 }
 
 .taskRow strong {
-  display: block;
   font-size: 13px;
 }
 
@@ -657,6 +659,11 @@ pre#log {
   width: 18px;
   height: 18px;
   margin: 0;
+}
+
+.taskRow input[type="checkbox"]:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
 }
 
 .miniProgress {
@@ -683,7 +690,7 @@ pre#log {
 }
 
 .taskActions button {
-  min-width: 60px;
+  min-width: 68px;
   padding: 6px 9px;
   font-size: 12px;
 }
@@ -700,6 +707,14 @@ pre#log {
   border-color: #fb923c88;
   color: #fed7aa;
   font-weight: 600;
+}
+
+.btnDone {
+  background: #064e3bcc;
+  border-color: #34d39977;
+  color: #a7f3d0;
+  font-weight: 600;
+  cursor: default;
 }
 
 .miniRow {
