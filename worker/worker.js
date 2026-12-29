@@ -1,24 +1,1181 @@
-// CDS Task Cloudflare Worker 0.11-test
-// Bindings/secrets: KV STATE, SYNC_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, CDS_USERNAME, CDS_PASSWORD, CDS_TOKEN (tùy chọn), CDS_USER_ID
-const API='https://api_cds.hcmict.io/api/';
-const json=(x,s=200)=>new Response(JSON.stringify(x),{status:s,headers:{'Content-Type':'application/json'}});
-async function tg(env,text){const cfg=JSON.parse(await env.STATE.get('config')||'{}');const token=cfg.credentials?.telegramToken||env.TELEGRAM_BOT_TOKEN;const chat=cfg.credentials?.telegramChatId||env.TELEGRAM_CHAT_ID;if(!token||!chat)return;await fetch(`https://api.telegram.org/bot${token}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:chat,text})});}
-async function api(env,path,body){const token=await env.STATE.get('cdsToken')||env.CDS_TOKEN;if(!token)throw new Error('Chưa có CDS_TOKEN');const r=await fetch(API+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:body?JSON.stringify(body):undefined});if(r.status===401)throw new Error('Phiên CDS hết hạn');const j=await r.json();if(!j.success)throw new Error(j.message||'API CDS lỗi');return typeof j.data==='string'?JSON.parse(j.data):j.data;}
+// CDS Task Cloudflare Worker 0.12-test
+// Single-file ES module (no npm dependencies) so it can be pasted directly
+// into Cloudflare Dashboard OR deployed via worker/wrangler.jsonc.
+//
+// Bindings & Secrets:
+//   KV binding: STATE
+//   Required secret: SYNC_KEY
+//   Recommended secrets (take priority over values synced from addon KV):
+//     CDS_USERNAME, CDS_PASSWORD, CDS_USER_ID,
+//     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+//     TG_WEBHOOK_SECRET (optional), CDS_API_KEY (optional), CDS_TOKEN (optional)
 
-const SERVICE_URL='https://cds.hcmict.io/';
-function cookieJar(old,headers){const jar={...(old||{})};const list=headers.getSetCookie?headers.getSetCookie():[headers.get('set-cookie')].filter(Boolean);for(const c of list){const pair=c.split(';')[0];const i=pair.indexOf('=');if(i>0)jar[pair.slice(0,i).trim()]=pair.slice(i+1).trim();}return jar;}
-const cookieHeader=jar=>Object.entries(jar||{}).map(([k,v])=>`${k}=${v}`).join('; ');
-function hiddenFields(html){const out={};for(const m of html.matchAll(/<input\b[^>]*>/gi)){const tag=m[0];const name=/\bname=["']([^"']+)["']/i.exec(tag)?.[1];const value=/\bvalue=["']([^"']*)["']/i.exec(tag)?.[1]??'';if(name)out[name]=value.replace(/&amp;/g,'&').replace(/&quot;/g,'"');}return out;}
-async function casFetch(url,state,init={}){const headers={...(init.headers||{}),Cookie:cookieHeader(state.cookies)};const r=await fetch(url,{...init,headers,redirect:'manual'});state.cookies=cookieJar(state.cookies,r.headers);return r;}
-async function startLogin(env){const cfg=JSON.parse(await env.STATE.get('config')||'{}');const username=cfg.credentials?.username||env.CDS_USERNAME;const password=cfg.credentials?.password||env.CDS_PASSWORD;if(!username||!password)throw new Error('Chưa cấu hình tài khoản CDS trong addon rồi đồng bộ Cloudflare');const old=JSON.parse(await env.STATE.get('loginState')||'null');if(old?.stage==='awaitingOtp'&&Date.now()-old.createdAt<10*60*1000)return old;const rr=await fetch(API+'auth/authSSO/redirect-sso?service_url='+encodeURIComponent(SERVICE_URL));const rj=await rr.json();const casUrl=rj.data;if(!casUrl)throw new Error('CDS không trả URL CAS');const state={stage:'password',casUrl,cookies:{},createdAt:Date.now()};let r=await casFetch(casUrl,state);let html=await r.text();let hidden=hiddenFields(html);const form=new URLSearchParams({username,password,lt:hidden.lt||'',execution:hidden.execution||'',_eventId:hidden._eventId||'submit'});r=await casFetch(casUrl,state,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:form});html=await r.text();hidden=hiddenFields(html);if(!html.includes('validate_pass_otp'))throw new Error('CAS chưa hiện form OTP, kiểm tra tài khoản/mật khẩu');state.stage='awaitingOtp';state.hidden={lt:hidden.lt||'',execution:hidden.execution||'',_eventId:hidden._eventId||'submit'};state.createdAt=Date.now();await env.STATE.put('loginState',JSON.stringify(state),{expirationTtl:900});await tg(env,'🔑 Phiên CDS hết hạn. Nhắn OTP theo mẫu: OTP 123456');return state;}
-async function completeLogin(env,otp){const state=JSON.parse(await env.STATE.get('loginState')||'null');if(!state||state.stage!=='awaitingOtp')throw new Error('Chưa có phiên chờ OTP');const form=new URLSearchParams({validate_pass_otp:otp,lt:state.hidden.lt||'',execution:state.hidden.execution||'',_eventId:state.hidden._eventId||'submit'});let r=await casFetch(state.casUrl,state,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:form});let loc=r.headers.get('location');if(!loc){const html=await r.text();loc=hiddenFields(html).ticket?null:null;if(!loc)throw new Error('OTP không đúng hoặc CAS chưa chuyển về CDS');}const back=new URL(loc,state.casUrl);const ticket=back.searchParams.get('ticket');if(!ticket)throw new Error('CAS không trả ticket');const lr=await fetch(API+'auth/authSSO/login-sso?ticket='+encodeURIComponent(ticket)+'&service_url='+encodeURIComponent(SERVICE_URL),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const lj=await lr.json();const data=typeof lj.data==='string'?JSON.parse(lj.data):lj.data;const token=data?.token||data?.accessToken;const userId=data?.user?.usid||data?.userId||data?.usid;if(!lj.success||!token)throw new Error(lj.message||'CDS không trả token');await env.STATE.put('cdsToken',token);if(userId)await env.STATE.put('cdsUserId',String(userId));await env.STATE.delete('loginState');await tg(env,'✅ Đăng nhập CDS lại thành công, Worker tiếp tục theo dõi task.');return true;}
-const nowVN=()=>new Date().toLocaleString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh'});
-const stateOf=t=>t.status_id==10?'done':t.status_id==0?'new':(t.status_id==2&&t.running_flag!=2?'run':'pause');
-const taskLine=(t,used,planned)=>`${t.code} – ${t.task_name||''}\nThời gian: ${nowVN()}\nĐã dùng: ${planned?Math.round(used/planned*1000)/10:0}% (${used.toFixed(2)}/${planned} giờ)`;
-const closeTimeReached=t=>{if(!t)return true;const[h,m]=t.split(':').map(Number);const now=new Date(new Date().toLocaleString('en-US',{timeZone:'Asia/Ho_Chi_Minh'}));return now.getHours()*60+now.getMinutes()>=h*60+m;};
-const endDateReached=async(env,t,s)=>{if(!s.closeOnEndDate)return closeTimeReached(s.closeTime);let end=t.schedule_end;if(!end){try{const info=await api(env,`work/Task/GetTaskInfo?taskId=${t.task_id}&boardId=${t.board_id||''}`);end=(info.task||info).schedule_end;}catch{}}if(!end)return false;const today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Ho_Chi_Minh'});return today>=String(end).slice(0,10)&&closeTimeReached(s.closeTime||'17:00');};
-async function check(env){const cfg=JSON.parse(await env.STATE.get('config')||'{}');const s=cfg.settings||{};const uid=Number(await env.STATE.get('cdsUserId')||cfg.credentials?.userId||env.CDS_USER_ID);const d=await api(env,'work/TaskReport/GetReportTaskByUserCurrentFunc',{searchText:'',arrUserIds:JSON.stringify([uid]),startDate:'',endDate:''});const list=[...(d.doing_assignee_task||[]),...(d.doing_assignee_task_start||[])].filter(t=>!uid||t.assignee_id==uid);for(const t of list){const planned=Number(t.planned_duration_time)||0;let used=Number(t.actual_execution_time)||0;const running=t.status_id==2&&t.running_flag!=2;if(running){try{const logs=await api(env,'work/TaskLog/GetTaskLog?taskId='+t.task_id);const last=(logs||[]).find(l=>/bắt đầu công việc|tạm dừng công việc|hoàn thành/i.test(l.des1||''));const m=/(\d+)\/(\d+)\/(\d+)\s+(\d+):(\d+)/.exec(last?.create_day||'');if(last&&/bắt đầu/i.test(last.des1)&&m){const since=new Date(`${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}T${m[4].padStart(2,'0')}:${m[5]}:00+07:00`);used+=Math.max(0,(Date.now()-since)/36e5);}}catch{}}const pct=planned?used/planned*100:0;if(s.autoDone&&s.content&&running&&planned&&pct>=(s.percent||99)&&await endDateReached(env,t,s)){const lock='done:'+t.task_id;if(await env.STATE.get(lock))continue;await env.STATE.put(lock,String(Date.now()));const c=await api(env,'work/TaskComment/AddTaskComment',{comment:s.content,task_id:Number(t.task_id),file_attachment_ids:[]});if(String(c)!=='1')throw new Error('CDS không xác nhận nội dung');const r=await api(env,'work/Task/DoneTask',{task_id:Number(t.task_id)});if(String(r)!=='1')throw new Error('CDS không xác nhận hoàn thành');let nextMsg='';if(s.autoNext){const q=(s.queue||[]).map(Number);const next=q.map(id=>list.find(y=>Number(y.task_id)===id)).find(y=>y&&Number(y.task_id)!==Number(t.task_id)&&stateOf(y)!=='run'&&stateOf(y)!=='done');if(next){const x=await api(env,'work/Task/DoingTask',{task_id:Number(next.task_id)});if(String(x)!=='1')throw new Error('CDS không xác nhận chạy task tiếp theo '+(typeof x==='string'?x:''));nextMsg=`\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.task_name||''}`;}}await tg(env,`✅ Đã báo hoàn thành task\n${taskLine(t,used,planned)}${nextMsg}`);}}return list.length;}
-export default{
- async fetch(req,env){const u=new URL(req.url);if(u.pathname==='/health')return json({ok:true,service:'cds-task-worker',version:'0.11-test'});if(u.pathname==='/admin/config'&&req.method==='POST'){if(req.headers.get('Authorization')!=='Bearer '+env.SYNC_KEY)return json({ok:false,error:'Sai sync key'},401);const body=await req.json();await env.STATE.put('config',JSON.stringify(body));return json({ok:true,saved:true});}if(u.pathname==='/telegram'&&req.method==='POST'){const body=await req.json();const msg=body.message||{};const cfg=JSON.parse(await env.STATE.get('config')||'{}');const allowedChat=cfg.credentials?.telegramChatId||env.TELEGRAM_CHAT_ID;if(String(msg.chat?.id)!==String(allowedChat))return json({ok:true,ignored:true});const m=/^OTP\s+(\d{4,8})$/i.exec((msg.text||'').trim());if(m){await env.STATE.put('pendingOtp',m[1],{expirationTtl:300});try{await completeLogin(env,m[1]);}catch(e){await tg(env,'❌ Đăng nhập CDS lỗi: '+e.message);}}return json({ok:true});}return json({ok:false,error:'Not found'},404);},
- async scheduled(event,env,ctx){ctx.waitUntil(check(env).catch(async e=>{if(/hết hạn|Chưa có CDS_TOKEN/.test(e.message)){try{await startLogin(env);}catch(x){await tg(env,'❌ Không mở được đăng nhập CDS: '+x.message);}}else await tg(env,'❌ CDS Worker: '+e.message);}));}
+const WORKER_VERSION = '0.12-test';
+const API = 'https://api_cds.hcmict.io/api/';
+const SERVICE_URL = 'https://cds.hcmict.io';
+const CAS_HOST = 'id.vnpt.com.vn';
+const ALERT_THRESHOLDS = [80, 90, 95];
+const SAFETY_PAUSE_PCT = 98.5;
+const DONE_LOCK_TTL_S = 24 * 3600;
+const PAUSE_LOCK_TTL_S = 24 * 3600;
+const ALERT_TTL_MS = 7 * 24 * 3600 * 1000;
+const LOGIN_COOLDOWN_MS = 6 * 3600 * 1000;
+const ERROR_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 15000;
+const RETRY_DELAYS_MS = [1200, 2200];
+const QUIET_START_HOUR = 21;
+const QUIET_END_HOUR = 7;
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+
+function logInfo(message, extra = {}) {
+  console.log(JSON.stringify({ level: 'info', message, ...extra }));
+}
+
+function logError(message, extra = {}) {
+  console.error(JSON.stringify({ level: 'error', message, ...extra }));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+export function vnParts(ms = Date.now()) {
+  const d = new Date(ms + 7 * 3600 * 1000);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const hours = d.getUTCHours();
+  const minutes = d.getUTCMinutes();
+  const seconds = d.getUTCSeconds();
+  return {
+    year,
+    month,
+    day,
+    hours,
+    minutes,
+    seconds,
+    ymd: `${year}-${pad2(month)}-${pad2(day)}`,
+    dmy: `${pad2(day)}/${pad2(month)}/${year}`,
+    hm: `${pad2(hours)}:${pad2(minutes)}`,
+  };
+}
+
+export function nowVN(ms = Date.now()) {
+  const p = vnParts(ms);
+  return `${p.hm}:${pad2(p.seconds)} ${p.dmy}`;
+}
+
+export function formatTimeVN(ms) {
+  const p = vnParts(ms);
+  return `${p.hm} ngày ${pad2(p.day)}/${pad2(p.month)}`;
+}
+
+export function normalizeDateYMD(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  const dmy = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(s);
+  if (dmy) {
+    return `${dmy[3]}-${pad2(dmy[2])}-${pad2(dmy[1])}`;
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (iso) {
+    return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  }
+  return '';
+}
+
+export function parseVN(raw) {
+  if (!raw) return null;
+  const s = String(raw).normalize('NFC').trim();
+  const m = /(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})/.exec(s);
+  if (!m) return null;
+  const iso = `${m[3]}-${pad2(m[2])}-${pad2(m[1])}T${pad2(m[4])}:${m[5]}:00+07:00`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function stateOf(t) {
+  if (t.status_id == 10 || t.status_id == 3 || Boolean(t.actual_end)) return 'done';
+  if (t.status_id == 0) return 'new';
+  if (t.status_id == 2 && t.running_flag != 2) return 'run';
+  return 'pause';
+}
+
+export function closeTimeReached(closeTime, nowMs = Date.now()) {
+  if (!closeTime) return true;
+  const parts = String(closeTime).split(':').map(Number);
+  if (parts.length < 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+    return true;
+  }
+  const now = vnParts(nowMs);
+  return now.hours * 60 + now.minutes >= parts[0] * 60 + parts[1];
+}
+
+export function endDateReached(t, settings = {}, nowMs = Date.now()) {
+  if (!settings.closeOnEndDate) return true;
+  const endYmd = normalizeDateYMD(t.schedule_ed || t.schedule_end);
+  if (!endYmd) return false;
+  const todayYmd = vnParts(nowMs).ymd;
+  if (todayYmd > endYmd) return true;
+  if (todayYmd < endYmd) return false;
+  return closeTimeReached(settings.closeTime || '17:00', nowMs);
+}
+
+function isQuietHour(nowMs = Date.now()) {
+  const h = vnParts(nowMs).hours;
+  return h >= QUIET_START_HOUR || h < QUIET_END_HOUR;
+}
+
+function renderContent(template, task) {
+  return String(template || '')
+    .trim()
+    .replaceAll('{{code}}', String(task.code || ''))
+    .replaceAll('{{task_name}}', String(task.task_name || task.name || ''));
+}
+
+function taskLine(t, used, planned, nowMs = Date.now()) {
+  const name = t.task_name || t.name || '';
+  const pct = planned ? Math.round((used / planned) * 1000) / 10 : 0;
+  return `${t.code} – ${name}\nThời gian: ${nowVN(nowMs)}\nĐã dùng: ${pct}% (${used.toFixed(2)}/${planned} giờ)`;
+}
+
+function decodeHtmlEntities(s) {
+  return String(s || '')
+    .replaceAll('&amp;', '&')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&#x27;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>');
+}
+
+function parseTagAttr(tag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = re.exec(tag);
+  if (!m) return null;
+  return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '');
+}
+
+export function extractForm(html, requiredField) {
+  const text = String(html || '');
+  const forms = [...text.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)];
+  const fieldRe = new RegExp(`\\bname\\s*=\\s*["']?${requiredField}["'\\s>/]`, 'i');
+
+  let matched = forms.find((f) => fieldRe.test(f[2]));
+  if (!matched && forms.length === 1) {
+    matched = forms[0];
+  }
+
+  const formAttrs = matched ? matched[1] : '';
+  const formBody = matched ? matched[2] : text;
+  const action = parseTagAttr(`<form ${formAttrs}>`, 'action') || '';
+  const fields = {};
+
+  for (const m of formBody.matchAll(/<input\b[^>]*>/gi)) {
+    const tag = m[0];
+    const name = parseTagAttr(tag, 'name');
+    if (!name) continue;
+    const type = (parseTagAttr(tag, 'type') || 'text').toLowerCase();
+    if (type === 'submit' && name !== '_eventId') continue;
+    if ((type === 'checkbox' || type === 'radio') && !/\bchecked\b/i.test(tag)) continue;
+    const value = parseTagAttr(tag, 'value') ?? '';
+    fields[name] = value;
+  }
+
+  return { action, fields, found: Boolean(matched) };
+}
+
+export async function verifySecret(provided, expected) {
+  if (typeof expected !== 'string' || expected.length === 0) return false;
+  if (typeof provided !== 'string' || provided.length === 0) return false;
+  const encoder = new TextEncoder();
+  const [providedHash, expectedHash] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
+    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === 'function') {
+    return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
+  }
+  const a = new Uint8Array(providedHash);
+  const b = new Uint8Array(expectedHash);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function readJsonKV(env, key, fallback) {
+  const raw = await env.STATE.get(key);
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function resolveCreds(env, cfg = {}) {
+  const c = cfg.credentials || {};
+  return {
+    username: env.CDS_USERNAME || c.username || '',
+    password: env.CDS_PASSWORD || c.password || '',
+    userId: String(env.CDS_USER_ID || c.userId || ''),
+    apiKey: env.CDS_API_KEY || c.apiKey || '',
+    telegramToken: env.TELEGRAM_BOT_TOKEN || c.telegramToken || '',
+    telegramChatId: String(env.TELEGRAM_CHAT_ID || c.telegramChatId || cfg.settings?.tgChat || ''),
+    webhookSecret: env.TG_WEBHOOK_SECRET || cfg.webhookSecret || '',
+  };
+}
+
+async function tg(env, creds, text) {
+  if (!creds?.telegramToken || !creds?.telegramChatId) return false;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${creds.telegramToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: creds.telegramChatId, text }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!r.ok) {
+      logError('telegram send failed', { status: r.status });
+      return false;
+    }
+    return true;
+  } catch (e) {
+    logError('telegram send error', { error: e instanceof Error ? e.message : String(e) });
+    return false;
+  }
+}
+
+async function tgErrorWithCooldown(env, creds, message) {
+  const nowMs = Date.now();
+  const prev = await readJsonKV(env, 'lastErrorAlert', null);
+  if (prev && prev.message === message && nowMs - Number(prev.at) < ERROR_ALERT_COOLDOWN_MS) {
+    return false;
+  }
+  await env.STATE.put('lastErrorAlert', JSON.stringify({ message, at: nowMs }), {
+    expirationTtl: 3600,
+  });
+  return tg(env, creds, message);
+}
+
+function extractErrorSnippet(rawText, status) {
+  const s = String(rawText || '').trim();
+  return s ? s.slice(0, 200) : `HTTP ${status}`;
+}
+
+async function cdsApi(ctx, path, body) {
+  if (!ctx.token) {
+    throw new Error('Chưa có CDS_TOKEN');
+  }
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer ' + ctx.token,
+  };
+  if (ctx.creds.apiKey) {
+    headers['x-api-key'] = ctx.creds.apiKey;
+  }
+  const sep = path.includes('?') ? '&' : '?';
+  const url = `${API}${path}${sep}t=${Date.now()}`;
+
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    const r = await fetch(url, {
+      method: body !== undefined ? 'POST' : 'GET',
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+    if (r.status === 401) {
+      throw new Error('Phiên CDS hết hạn');
+    }
+
+    if (r.status === 429) {
+      if (attempt < RETRY_DELAYS_MS.length) {
+        await sleep(RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw new Error('CDS quá tải giới hạn 10 req/giây (HTTP 429)');
+    }
+
+    const contentType = r.headers.get('content-type') || '';
+    const rawText = await r.text();
+
+    if (!r.ok) {
+      throw new Error(`API CDS lỗi HTTP ${r.status}: ${extractErrorSnippet(rawText, r.status)}`);
+    }
+    if (!contentType.includes('json')) {
+      throw new Error(`API CDS trả dữ liệu không phải JSON: ${extractErrorSnippet(rawText, r.status)}`);
+    }
+
+    let j;
+    try {
+      j = JSON.parse(rawText);
+    } catch {
+      throw new Error('Không đọc được JSON từ CDS API');
+    }
+
+    if (!j.success) {
+      throw new Error(j.message || 'API CDS lỗi');
+    }
+
+    if (typeof j.data === 'string') {
+      try {
+        return JSON.parse(j.data);
+      } catch {
+        return j.data;
+      }
+    }
+    return j.data;
+  }
+
+  throw new Error('API CDS lỗi sau nhiều lần thử lại');
+}
+
+function mergeCookies(oldJar, headers) {
+  const jar = { ...(oldJar || {}) };
+  let list = [];
+  if (typeof headers.getSetCookie === 'function') {
+    list = headers.getSetCookie();
+  } else {
+    const single = headers.get('set-cookie');
+    if (single) list = [single];
+  }
+  for (const item of list) {
+    const pair = String(item).split(';')[0];
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      jar[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+  }
+  return jar;
+}
+
+function cookieHeader(jar) {
+  return Object.entries(jar || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function casFollow(url, state, init = {}) {
+  let currentUrl = url;
+  let currentInit = { ...init };
+
+  for (let hop = 0; hop < 6; hop += 1) {
+    const headers = { ...(currentInit.headers || {}) };
+    const cookieStr = cookieHeader(state.cookies);
+    if (cookieStr) headers.Cookie = cookieStr;
+
+    const r = await fetch(currentUrl, {
+      ...currentInit,
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+    state.cookies = mergeCookies(state.cookies, r.headers);
+    const loc = r.headers.get('location');
+
+    if (r.status >= 300 && r.status < 400 && loc) {
+      const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.searchParams.has('ticket') || nextUrl.origin === SERVICE_URL) {
+        return { response: r, finalUrl: currentUrl, ticketLocation: nextUrl.toString() };
+      }
+      if (nextUrl.hostname === CAS_HOST) {
+        currentUrl = nextUrl.toString();
+        currentInit = { method: 'GET' };
+        continue;
+      }
+      return { response: r, finalUrl: currentUrl, ticketLocation: nextUrl.toString() };
+    }
+
+    return { response: r, finalUrl: currentUrl, ticketLocation: '' };
+  }
+
+  throw new Error('CAS redirect quá nhiều lần');
+}
+
+function resolveActionUrl(action, fallbackUrl) {
+  if (!action) return fallbackUrl;
+  try {
+    return new URL(action, fallbackUrl).toString();
+  } catch {
+    return fallbackUrl;
+  }
+}
+
+export async function startLogin(env, cfg = {}, options = {}) {
+  const { force = false, nowMs = Date.now() } = options;
+  const creds = resolveCreds(env, cfg);
+  const settings = cfg.settings || {};
+
+  if (!creds.username || !creds.password) {
+    throw new Error('Chưa cấu hình Email đăng nhập VNPT / Mật khẩu VNPT (trong addon hoặc Secrets)');
+  }
+
+  const existing = await readJsonKV(env, 'loginState', null);
+  if (!force && existing?.stage === 'awaitingOtp' && nowMs - Number(existing.createdAt) < 10 * 60 * 1000) {
+    return { skipped: true, reason: 'already_awaiting_otp', state: existing };
+  }
+
+  if (!force) {
+    if (settings.quietHours !== false && isQuietHour(nowMs)) {
+      return { skipped: true, reason: 'quiet_hours' };
+    }
+    const cooldown = await readJsonKV(env, 'loginCooldown', null);
+    if (cooldown && nowMs - Number(cooldown.at) < LOGIN_COOLDOWN_MS) {
+      return { skipped: true, reason: 'cooldown' };
+    }
+  }
+
+  const rr = await fetch(
+    `${API}auth/authSSO/redirect-sso?service_url=${encodeURIComponent(SERVICE_URL)}`,
+    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
+  );
+  const rj = await rr.json();
+  const casUrl = rj?.data;
+  if (!casUrl) {
+    throw new Error('CDS không trả URL đăng nhập CAS');
+  }
+
+  const state = {
+    stage: 'password',
+    casUrl,
+    actionUrl: casUrl,
+    cookies: {},
+    hidden: {},
+    createdAt: nowMs,
+  };
+
+  const getStep = await casFollow(casUrl, state, { method: 'GET' });
+  const loginHtml = await getStep.response.text();
+  const loginForm = extractForm(loginHtml, 'username');
+  const loginPostUrl = resolveActionUrl(loginForm.action, getStep.finalUrl);
+
+  const form = new URLSearchParams({
+    ...loginForm.fields,
+    username: creds.username,
+    password: creds.password,
+    _eventId: loginForm.fields._eventId || 'submit',
+  });
+
+  const postStep = await casFollow(loginPostUrl, state, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+  });
+  const otpHtml = await postStep.response.text();
+
+  if (!/validate_pass_otp/i.test(otpHtml)) {
+    await env.STATE.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'no_otp_form' }), {
+      expirationTtl: 6 * 3600,
+    });
+    throw new Error('CAS chưa hiện form OTP — kiểm tra Email đăng nhập VNPT và mật khẩu');
+  }
+
+  const otpForm = extractForm(otpHtml, 'validate_pass_otp');
+  state.stage = 'awaitingOtp';
+  state.casUrl = postStep.finalUrl;
+  state.actionUrl = resolveActionUrl(otpForm.action, postStep.finalUrl);
+  state.hidden = {
+    lt: otpForm.fields.lt ?? '',
+    execution: otpForm.fields.execution ?? '',
+    _eventId: otpForm.fields._eventId || 'submit',
+  };
+  state.createdAt = nowMs;
+
+  await env.STATE.put('loginState', JSON.stringify(state), { expirationTtl: 900 });
+  await env.STATE.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'otp_sent' }), {
+    expirationTtl: 6 * 3600,
+  });
+
+  await tg(
+    env,
+    creds,
+    '🔑 Phiên CDS hết hạn. Trả lời OTP theo mẫu:\nOTP 123456\n(Hoặc nhắn /login nếu OTP hết hạn)'
+  );
+  logInfo('cas otp requested');
+  return { ok: true, stage: 'awaitingOtp' };
+}
+
+export async function completeLogin(env, cfg = {}, otp) {
+  const creds = resolveCreds(env, cfg);
+  const state = await readJsonKV(env, 'loginState', null);
+  if (!state || state.stage !== 'awaitingOtp') {
+    throw new Error('Chưa có phiên chờ OTP — nhắn /login để bắt đầu');
+  }
+
+  const form = new URLSearchParams({
+    ...(state.hidden || {}),
+    validate_pass_otp: otp,
+    _eventId: state.hidden?._eventId || 'submit',
+  });
+
+  const postUrl = state.actionUrl || state.casUrl;
+  const step = await casFollow(postUrl, state, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+  });
+
+  let loc = step.ticketLocation;
+  if (!loc) {
+    const html = await step.response.text();
+    if (/validate_pass_otp/i.test(html)) {
+      const retryForm = extractForm(html, 'validate_pass_otp');
+      const updatedState = {
+        ...state,
+        casUrl: step.finalUrl,
+        actionUrl: resolveActionUrl(retryForm.action, step.finalUrl),
+        hidden: {
+          lt: retryForm.fields.lt ?? '',
+          execution: retryForm.fields.execution ?? '',
+          _eventId: retryForm.fields._eventId || 'submit',
+        },
+        createdAt: Date.now(),
+      };
+      await env.STATE.put('loginState', JSON.stringify(updatedState), { expirationTtl: 900 });
+      throw new Error('OTP không đúng hoặc đã hết hạn — bạn có thể nhắn lại OTP mới');
+    }
+    throw new Error('CAS chưa chuyển về CDS sau khi gửi OTP');
+  }
+
+  const back = new URL(loc, state.casUrl);
+  const ticket = back.searchParams.get('ticket');
+  if (!ticket) {
+    throw new Error('CAS không trả ticket');
+  }
+
+  const loginHeaders = { 'Content-Type': 'application/json' };
+  if (creds.apiKey) {
+    loginHeaders['x-api-key'] = creds.apiKey;
+  }
+  const lr = await fetch(
+    `${API}auth/authSSO/login-sso?ticket=${encodeURIComponent(ticket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
+    {
+      method: 'POST',
+      headers: loginHeaders,
+      body: '{}',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
+  );
+  const lj = await lr.json();
+  const data = typeof lj.data === 'string' ? JSON.parse(lj.data) : lj.data;
+  const token = data?.token || data?.accessToken;
+  const userId = data?.user?.user_id || data?.user?.usid || data?.userId || data?.usid;
+
+  if (!lj.success || !token) {
+    throw new Error(lj.message || 'CDS không trả token sau login-sso');
+  }
+
+  await env.STATE.put('cdsToken', String(token));
+  if (userId) {
+    await env.STATE.put('cdsUserId', String(userId));
+  }
+  await env.STATE.delete('loginState');
+  await env.STATE.delete('loginCooldown');
+  await env.STATE.delete('lastErrorAlert');
+
+  await tg(env, creds, '✅ Đăng nhập CDS lại thành công, Worker tiếp tục theo dõi task.');
+  logInfo('cas login completed', { hasUserId: Boolean(userId) });
+  return { ok: true, userId: userId ? String(userId) : '' };
+}
+
+export function getLatestRunningStartMs(logs) {
+  if (!Array.isArray(logs)) return null;
+  const statusLogs = logs.filter((l) => l && (l.type === 4 || l.type == null));
+  const pool = statusLogs.length ? statusLogs : logs;
+  const last = pool.find((l) => {
+    const des = String(l.des1 || '').normalize('NFC');
+    return /bắt đầu công việc|tạm dừng công việc|hoàn thành/i.test(des);
+  });
+  if (!last) return null;
+  const des = String(last.des1 || '').normalize('NFC');
+  if (!/bắt đầu/i.test(des)) return null;
+  return parseVN(last.create_day);
+}
+
+function pruneAlerts(alerts, nowMs) {
+  const out = {};
+  for (const [k, v] of Object.entries(alerts || {})) {
+    const ts = Number(v);
+    if (Number.isFinite(ts) && nowMs - ts < ALERT_TTL_MS) {
+      out[k] = ts;
+    }
+  }
+  return out;
+}
+
+async function buildApiContext(env, cfgOverride) {
+  const cfg = cfgOverride || (await readJsonKV(env, 'config', {}));
+  const creds = resolveCreds(env, cfg);
+  const [storedToken, storedUid] = await Promise.all([
+    env.STATE.get('cdsToken'),
+    env.STATE.get('cdsUserId'),
+  ]);
+  const token = storedToken || env.CDS_TOKEN || '';
+  const uid = Number(storedUid || creds.userId) || 0;
+  return { cfg, creds, token, uid };
+}
+
+async function loadTasks(ctx, nowMs = Date.now()) {
+  if (!ctx.uid) {
+    throw new Error('Thiếu CDS User ID — hãy đồng bộ từ addon hoặc đặt CDS_USER_ID');
+  }
+  const startDate = vnParts(nowMs - 180 * 24 * 3600 * 1000).dmy;
+  const endDate = vnParts(nowMs).dmy;
+  const d = await cdsApi(ctx, 'work/TaskReport/GetReportTaskByUserCurrentFunc', {
+    searchText: '',
+    arrUserIds: JSON.stringify([ctx.uid]),
+    startDate,
+    endDate,
+  });
+  const list = [
+    ...(d?.doing_assignee_task || []),
+    ...(d?.doing_assignee_task_start || []),
+  ].filter((t) => Number(t.assignee_id) === ctx.uid);
+
+  const enriched = [];
+  for (const t of list) {
+    const taskId = Number(t.task_id);
+    const planned = Number(t.planned_duration_time) || 0;
+    let used = Number(t.actual_execution_time) || 0;
+    const state = stateOf(t);
+    const running = state === 'run';
+
+    if (running) {
+      try {
+        const logs = await cdsApi(ctx, `work/TaskLog/GetTaskLog?taskId=${taskId}`);
+        const sinceMs = getLatestRunningStartMs(logs);
+        if (sinceMs) {
+          used += Math.max(0, (nowMs - sinceMs) / 36e5);
+        }
+      } catch {
+        // Keep server value if log request fails.
+      }
+    }
+
+    const pct = planned ? (used / planned) * 100 : 0;
+    const targetPct = Math.min(100, Math.max(1, Number(ctx.cfg.settings?.percent) || 99));
+    let eta = null;
+    if (running && planned > 0 && pct < targetPct) {
+      const remH = Math.max(0, (planned * targetPct) / 100 - used);
+      eta = formatTimeVN(nowMs + remH * 36e5);
+    }
+
+    enriched.push({
+      raw: t,
+      id: taskId,
+      code: t.code,
+      name: t.task_name || '',
+      state,
+      running,
+      used,
+      planned,
+      pct,
+      scheduleEnd: normalizeDateYMD(t.schedule_ed || t.schedule_end),
+      eta,
+    });
+  }
+
+  return enriched;
+}
+
+async function hasExistingComment(ctx, taskId, comment) {
+  try {
+    const comments = await cdsApi(ctx, `work/TaskComment/GetTaskComment?taskId=${taskId}`);
+    if (!Array.isArray(comments)) return false;
+    const target = comment.trim().normalize('NFC');
+    return comments.some((c) => String(c.comment || '').trim().normalize('NFC') === target);
+  } catch {
+    return false;
+  }
+}
+
+async function completeTaskFlow(env, ctx, task, allTasks, nowMs = Date.now()) {
+  const s = ctx.cfg.settings || {};
+  const noteTemplate = s.taskNotes?.[String(task.id)] || s.content || '';
+  const commentText = renderContent(noteTemplate, task.raw);
+  if (!commentText) {
+    throw new Error(`Task ${task.code} chưa có nội dung hoàn thành`);
+  }
+
+  const alreadyCommented = await hasExistingComment(ctx, task.id, commentText);
+  if (!alreadyCommented) {
+    const c = await cdsApi(ctx, 'work/TaskComment/AddTaskComment', {
+      comment: commentText,
+      task_id: task.id,
+      file_attachment_ids: [],
+    });
+    if (String(c) !== '1') {
+      throw new Error('CDS không xác nhận nội dung hoàn thành');
+    }
+  }
+
+  if (task.state === 'pause') {
+    const resumeRes = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: task.id });
+    if (String(resumeRes) !== '1') {
+      throw new Error('CDS không xác nhận bật lại task trước khi hoàn thành');
+    }
+  }
+
+  const r = await cdsApi(ctx, 'work/Task/DoneTask', { task_id: task.id });
+  if (String(r) !== '1') {
+    throw new Error('CDS không xác nhận hoàn thành task');
+  }
+
+  await env.STATE.put(`done:${task.id}`, String(nowMs), { expirationTtl: DONE_LOCK_TTL_S });
+
+  let queue = Array.isArray(s.queue) ? s.queue.map(Number) : [];
+  let queueChanged = false;
+  if (queue.includes(task.id)) {
+    queue = queue.filter((id) => id !== task.id);
+    queueChanged = true;
+    const nextCfg = { ...ctx.cfg, settings: { ...s, queue } };
+    ctx.cfg = nextCfg;
+    await env.STATE.put('config', JSON.stringify(nextCfg));
+  }
+
+  let nextMsg = '';
+  if (s.autoNext && queue.length) {
+    const next = queue
+      .map((id) => allTasks.find((y) => y.id === id))
+      .find((y) => y && y.id !== task.id && y.state !== 'run' && y.state !== 'done');
+    if (next) {
+      const x = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: next.id });
+      if (String(x) !== '1') {
+        throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
+      }
+      nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`;
+    }
+  }
+
+  await tg(env, ctx.creds, `✅ Đã báo hoàn thành task\n${taskLine(task.raw, task.used, task.planned, nowMs)}${nextMsg}`);
+  logInfo('task completed', { taskId: task.id, code: task.code, queueChanged });
+  return { ok: true, nextMsg };
+}
+
+export async function check(env, options = {}) {
+  const nowMs = options.nowMs || Date.now();
+  const ctx = await buildApiContext(env);
+  const s = ctx.cfg.settings || {};
+
+  const tasks = await loadTasks(ctx, nowMs);
+  const prevAlerts = await readJsonKV(env, 'alerts', {});
+  const alerts = pruneAlerts(prevAlerts, nowMs);
+  let alertsDirty = Object.keys(alerts).length !== Object.keys(prevAlerts).length;
+
+  const targetPct = Math.min(100, Math.max(1, Number(s.percent) || 99));
+  const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
+  const errors = [];
+
+  for (const task of tasks) {
+    try {
+      if (task.running && task.planned > 0) {
+        for (const th of ALERT_THRESHOLDS) {
+          const key = `${task.id}|${th}`;
+          if (task.pct >= th && !alerts[key]) {
+            alerts[key] = nowMs;
+            alertsDirty = true;
+            await tg(
+              env,
+              ctx.creds,
+              `⚠ Task ${task.code} đã chạy ${task.pct.toFixed(1)}% giờ kế hoạch (mốc ${th}%)`
+            );
+          }
+        }
+      }
+
+      const reachedEnd = endDateReached(task.raw, s, nowMs);
+
+      if (
+        s.autoDone &&
+        s.closeOnEndDate &&
+        task.running &&
+        task.planned > 0 &&
+        !reachedEnd &&
+        task.pct >= safetyPausePct
+      ) {
+        const pLock = `pause:${task.id}`;
+        if (!(await env.STATE.get(pLock))) {
+          const pRes = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: task.id });
+          if (String(pRes) !== '1') {
+            throw new Error(`Không tạm dừng bảo vệ được task ${task.code}`);
+          }
+          await env.STATE.put(pLock, String(nowMs), { expirationTtl: PAUSE_LOCK_TTL_S });
+          await tg(
+            env,
+            ctx.creds,
+            `⏸ Đã tạm dừng bảo vệ task chờ tới ngày kết thúc (${task.scheduleEnd || 'chưa rõ'} ${s.closeTime || '17:00'})\n${taskLine(task.raw, task.used, task.planned, nowMs)}`
+          );
+          continue;
+        }
+      }
+
+      const eligibleState =
+        task.running || (s.closeOnEndDate && task.state === 'pause' && reachedEnd);
+      const noteTemplate = s.taskNotes?.[String(task.id)] || s.content || '';
+      if (
+        s.autoDone &&
+        noteTemplate.trim() &&
+        eligibleState &&
+        task.planned > 0 &&
+        task.pct >= targetPct &&
+        reachedEnd
+      ) {
+        if (await env.STATE.get(`done:${task.id}`)) continue;
+        await completeTaskFlow(env, ctx, task, tasks, nowMs);
+      }
+    } catch (e) {
+      const msg = `${task.code}: ${e instanceof Error ? e.message : String(e)}`;
+      errors.push(msg);
+      logError('task check error', { taskId: task.id, error: msg });
+    }
+  }
+
+  if (alertsDirty) {
+    await env.STATE.put('alerts', JSON.stringify(alerts));
+  }
+
+  await env.STATE.put(
+    'lastCheck',
+    JSON.stringify({ at: nowMs, count: tasks.length, errors: errors.slice(0, 5) })
+  );
+
+  if (errors.length) {
+    await tgErrorWithCooldown(env, ctx.creds, `❌ CDS Worker lỗi:\n${errors.join('\n')}`);
+  }
+
+  return { count: tasks.length, errors };
+}
+
+function findTaskByQuery(tasks, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return null;
+  return (
+    tasks.find((t) => String(t.id) === q) ||
+    tasks.find((t) => String(t.code || '').toLowerCase() === q) ||
+    tasks.find((t) => String(t.code || '').toLowerCase().includes(q)) ||
+    null
+  );
+}
+
+async function handleTelegramCommand(env, cfg, text) {
+  const ctx = await buildApiContext(env, cfg);
+  const trimmed = String(text || '').trim();
+
+  const otpMatch = /^OTP\s+(\d{4,8})$/i.exec(trimmed);
+  if (otpMatch) {
+    try {
+      await completeLogin(env, cfg, otpMatch[1]);
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Đăng nhập CDS lỗi: ' + (e instanceof Error ? e.message : String(e)));
+    }
+    return;
+  }
+
+  if (/^\/login\b/i.test(trimmed)) {
+    try {
+      await startLogin(env, cfg, { force: true });
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Không mở được đăng nhập CDS: ' + (e instanceof Error ? e.message : String(e)));
+    }
+    return;
+  }
+
+  if (/^\/help\b/i.test(trimmed)) {
+    await tg(
+      env,
+      ctx.creds,
+      [
+        'Lệnh CDS Task Worker:',
+        '/status — Xem task đang làm, % và ETA',
+        '/start <mã> — Chạy task',
+        '/pause <mã> — Tạm dừng task',
+        '/done <mã> — Ghi nội dung và báo hoàn thành',
+        '/login — Chủ động xin OTP đăng nhập lại',
+        'OTP 123456 — Gửi mã OTP sau khi Worker yêu cầu',
+      ].join('\n')
+    );
+    return;
+  }
+
+  if (/^\/status\b/i.test(trimmed)) {
+    try {
+      const tasks = await loadTasks(ctx);
+      if (!tasks.length) {
+        await tg(env, ctx.creds, 'ℹ Không có task nào đang thực hiện.');
+        return;
+      }
+      const q = Array.isArray(ctx.cfg.settings?.queue) ? ctx.cfg.settings.queue.map(Number) : [];
+      const lines = tasks.map((t) => {
+        const icon = t.state === 'run' ? '▶' : t.state === 'done' ? '✅' : t.state === 'new' ? '🆕' : '⏸';
+        const qIdx = q.indexOf(t.id);
+        const qTag = qIdx >= 0 ? ` [#${qIdx + 1}]` : '';
+        const etaPart = t.eta ? ` · ETA ${t.eta}` : '';
+        return `${icon} ${t.code}${qTag} — ${t.pct.toFixed(1)}% (${t.used.toFixed(2)}/${t.planned}h)${etaPart}`;
+      });
+      await tg(env, ctx.creds, `📋 Trạng thái CDS (${nowVN()}):\n${lines.join('\n')}`);
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Lỗi /status: ' + (e instanceof Error ? e.message : String(e)));
+    }
+    return;
+  }
+
+  const startMatch = /^\/start\s+(.+)$/i.exec(trimmed);
+  if (startMatch) {
+    try {
+      const tasks = await loadTasks(ctx);
+      const t = findTaskByQuery(tasks, startMatch[1]);
+      if (!t) {
+        await tg(env, ctx.creds, `❌ Không tìm thấy task "${startMatch[1]}"`);
+        return;
+      }
+      if (t.state === 'run') {
+        await tg(env, ctx.creds, `ℹ Task ${t.code} đang chạy rồi.`);
+        return;
+      }
+      if (t.state === 'done') {
+        await tg(env, ctx.creds, `ℹ Task ${t.code} đã hoàn thành.`);
+        return;
+      }
+      const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
+      if (String(res) !== '1') throw new Error('CDS không xác nhận chạy task');
+      await tg(env, ctx.creds, `▶ Đã chạy task\n${taskLine(t.raw, t.used, t.planned)}`);
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Lỗi /start: ' + (e instanceof Error ? e.message : String(e)));
+    }
+    return;
+  }
+
+  const pauseMatch = /^\/pause\s+(.+)$/i.exec(trimmed);
+  if (pauseMatch) {
+    try {
+      const tasks = await loadTasks(ctx);
+      const t = findTaskByQuery(tasks, pauseMatch[1]);
+      if (!t) {
+        await tg(env, ctx.creds, `❌ Không tìm thấy task "${pauseMatch[1]}"`);
+        return;
+      }
+      if (t.state !== 'run') {
+        await tg(env, ctx.creds, `ℹ Task ${t.code} hiện không ở trạng thái đang chạy.`);
+        return;
+      }
+      const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
+      if (String(res) !== '1') throw new Error('CDS không xác nhận tạm dừng task');
+      await tg(env, ctx.creds, `⏸ Đã dừng task\n${taskLine(t.raw, t.used, t.planned)}`);
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Lỗi /pause: ' + (e instanceof Error ? e.message : String(e)));
+    }
+    return;
+  }
+
+  const doneMatch = /^\/done\s+(.+)$/i.exec(trimmed);
+  if (doneMatch) {
+    try {
+      const tasks = await loadTasks(ctx);
+      const t = findTaskByQuery(tasks, doneMatch[1]);
+      if (!t) {
+        await tg(env, ctx.creds, `❌ Không tìm thấy task "${doneMatch[1]}"`);
+        return;
+      }
+      if (t.state === 'done') {
+        await tg(env, ctx.creds, `ℹ Task ${t.code} đã hoàn thành rồi.`);
+        return;
+      }
+      await completeTaskFlow(env, ctx, t, tasks);
+    } catch (e) {
+      await tg(env, ctx.creds, '❌ Lỗi /done: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+}
+
+async function authorizeAdmin(req, env) {
+  if (!env.SYNC_KEY) {
+    return json({ ok: false, error: 'Worker chưa cấu hình secret SYNC_KEY' }, 500);
+  }
+  const auth = req.headers.get('Authorization') || '';
+  const match = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!match) {
+    return json({ ok: false, error: 'Thiếu Bearer SYNC_KEY' }, 401);
+  }
+  const valid = await verifySecret(match[1], env.SYNC_KEY);
+  if (!valid) {
+    return json({ ok: false, error: 'Sai sync key' }, 401);
+  }
+  return null;
+}
+
+function mergeConfig(oldCfg, incoming) {
+  const prevCreds = oldCfg?.credentials || {};
+  const nextCreds = incoming?.credentials || {};
+  const mergedCreds = { ...prevCreds };
+
+  for (const field of ['username', 'password', 'userId', 'apiKey', 'telegramToken', 'telegramChatId']) {
+    const val = nextCreds[field];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      mergedCreds[field] = val.trim();
+    } else if (typeof val === 'number') {
+      mergedCreds[field] = String(val);
+    }
+  }
+
+  return {
+    settings: { ...(oldCfg?.settings || {}), ...(incoming?.settings || {}) },
+    credentials: mergedCreds,
+    script: typeof incoming?.script === 'string' ? incoming.script : oldCfg?.script || '',
+    webhookSecret:
+      typeof incoming?.webhookSecret === 'string' && incoming.webhookSecret.trim().length > 0
+        ? incoming.webhookSecret.trim()
+        : oldCfg?.webhookSecret || '',
+    updatedAt: Date.now(),
+  };
+}
+
+export default {
+  async fetch(req, env) {
+    try {
+      const u = new URL(req.url);
+
+      if (u.pathname === '/health') {
+        return json({ ok: true, service: 'cds-task-worker', version: WORKER_VERSION });
+      }
+
+      if (u.pathname === '/admin/status' && req.method === 'GET') {
+        const deny = await authorizeAdmin(req, env);
+        if (deny) return deny;
+        const cfg = await readJsonKV(env, 'config', {});
+        const creds = resolveCreds(env, cfg);
+        const [token, storedUid, loginState, lastCheck] = await Promise.all([
+          env.STATE.get('cdsToken'),
+          env.STATE.get('cdsUserId'),
+          readJsonKV(env, 'loginState', null),
+          readJsonKV(env, 'lastCheck', null),
+        ]);
+        const queue = Array.isArray(cfg.settings?.queue) ? cfg.settings.queue : [];
+        return json({
+          ok: true,
+          version: WORKER_VERSION,
+          hasToken: Boolean(token || env.CDS_TOKEN),
+          hasUserId: Boolean(storedUid || creds.userId),
+          hasCredentials: Boolean(creds.username && creds.password),
+          hasTelegram: Boolean(creds.telegramToken && creds.telegramChatId),
+          hasWebhookSecret: Boolean(creds.webhookSecret),
+          loginStage: loginState?.stage || 'idle',
+          autoDone: Boolean(cfg.settings?.autoDone),
+          closeOnEndDate: Boolean(cfg.settings?.closeOnEndDate),
+          queueCount: queue.length,
+          lastCheck,
+          configUpdatedAt: cfg.updatedAt || null,
+        });
+      }
+
+      if (u.pathname === '/admin/config' && req.method === 'POST') {
+        const deny = await authorizeAdmin(req, env);
+        if (deny) return deny;
+        const body = await req.json();
+        const oldCfg = await readJsonKV(env, 'config', {});
+        const merged = mergeConfig(oldCfg, body);
+        await env.STATE.put('config', JSON.stringify(merged));
+
+        let sessionSaved = false;
+        if (body?.session?.token) {
+          await env.STATE.put('cdsToken', String(body.session.token));
+          if (body.session.userId) {
+            await env.STATE.put('cdsUserId', String(body.session.userId));
+          }
+          await env.STATE.delete('loginState');
+          await env.STATE.delete('loginCooldown');
+          sessionSaved = true;
+        }
+        logInfo('admin config updated', { sessionSaved });
+        return json({ ok: true, saved: true, sessionSaved });
+      }
+
+      if (u.pathname === '/admin/session' && req.method === 'POST') {
+        const deny = await authorizeAdmin(req, env);
+        if (deny) return deny;
+        const body = await req.json();
+        if (!body?.token) {
+          return json({ ok: false, error: 'Thiếu token' }, 400);
+        }
+        await env.STATE.put('cdsToken', String(body.token));
+        if (body.userId) {
+          await env.STATE.put('cdsUserId', String(body.userId));
+        }
+        await env.STATE.delete('loginState');
+        await env.STATE.delete('loginCooldown');
+        await env.STATE.delete('lastErrorAlert');
+        logInfo('admin session synced', { hasUserId: Boolean(body.userId) });
+        return json({ ok: true, saved: true });
+      }
+
+      if (u.pathname === '/telegram' && req.method === 'POST') {
+        const cfg = await readJsonKV(env, 'config', {});
+        const creds = resolveCreds(env, cfg);
+
+        if (creds.webhookSecret) {
+          const headerSecret = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+          const okSecret = await verifySecret(headerSecret, creds.webhookSecret);
+          if (!okSecret) {
+            return json({ ok: false, error: 'Unauthorized webhook' }, 401);
+          }
+        }
+
+        const body = await req.json();
+        const msg = body?.message || {};
+        if (!creds.telegramChatId || String(msg.chat?.id) !== String(creds.telegramChatId)) {
+          return json({ ok: true, ignored: true });
+        }
+
+        await handleTelegramCommand(env, cfg, msg.text || '');
+        return json({ ok: true });
+      }
+
+      return json({ ok: false, error: 'Not found' }, 404);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      logError('unhandled fetch error', { error });
+      return json({ ok: false, error: 'Internal error' }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          await check(env);
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          const cfg = await readJsonKV(env, 'config', {});
+          const creds = resolveCreds(env, cfg);
+          logError('scheduled check failed', { error: errMsg });
+
+          if (/hết hạn|Chưa có CDS_TOKEN/.test(errMsg)) {
+            try {
+              const res = await startLogin(env, cfg, { force: false });
+              if (res?.skipped) {
+                logInfo('startLogin skipped', { reason: res.reason });
+              }
+            } catch (loginErr) {
+              const msg = loginErr instanceof Error ? loginErr.message : String(loginErr);
+              await tgErrorWithCooldown(env, creds, '❌ Không mở được đăng nhập CDS: ' + msg);
+            }
+          } else {
+            await tgErrorWithCooldown(env, creds, '❌ CDS Worker: ' + errMsg);
+          }
+        }
+      })()
+    );
+  },
 };

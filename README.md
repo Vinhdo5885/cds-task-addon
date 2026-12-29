@@ -1,12 +1,21 @@
-# CDS Task — Editor Script 0.11-test
+# CDS Task — Editor Script 0.12-test
 
-Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, có 3 tab: Task, Script, Cloudflare.
+Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, cảnh báo Telegram, tự hoàn thành theo %, editor script như Tampermonkey và đồng bộ Cloudflare Worker chạy 24/7.
 
-- **Task:** danh sách nhiều task, nút Chạy/Dừng từng task, tick đưa vào hàng đợi theo thứ tự, bật **Tự chạy task tiếp theo** để khi task hiện tại hoàn thành hoặc đủ ngưỡng đóng thì tự chạy task kế tiếp đã tick. Chỉ tự chạy task đã tick, không tự chạy task ngoài hàng đợi. Mọi thao tác Chạy/Dừng/Hoàn thành/tự chuyển task/lỗi đều gửi Telegram kèm mã task, tên task, thời gian và %/giờ.
-- **Script:** editor script như Tampermonkey, lưu/bật/tắt/khôi phục, chạy trên CDS và CAS. Trình duyệt có thể yêu cầu bật “Cho phép user script” trong chi tiết addon.
-- **Cloudflare:** đồng bộ cài đặt, hàng đợi và script lên Worker riêng của từng người dùng để Worker kiểm tra task 24/7, kể cả khi máy và trình duyệt đã đóng.
+## Điểm mới ở 0.12-test
 
-Lần đầu vẫn phải mở `https://cds.hcmict.io` và đăng nhập CDS bình thường để addon đọc được task. Khi phiên hết hạn, Worker đăng nhập lại qua CAS và nhắn Telegram xin OTP; bạn trả lời theo mẫu `OTP 123456` (thay bằng OTP thật của bạn).
+- **Chế độ chạy rõ ràng (tránh xung đột đóng trùng):** chọn 1 nơi chạy tự động duy nhất — **Trình duyệt (Local)** hoặc **Cloudflare Worker (24/7)**. Khi chọn Worker, addon ở trình duyệt chỉ đọc để hiển thị tiến độ và tự đẩy phiên CDS mới lên Worker.
+- **Đóng ngay khi chạm ngưỡng % (mặc định):** tắt mặc định *Chờ đến ngày kết thúc* để task đóng ngay khi chạm ngưỡng (vd `99%`). Nếu bật *Chờ đến ngày kết thúc*, hệ thống so sánh đúng ngày ISO (`schedule_ed` / `DD/MM/YYYY`) và **tự tạm dừng bảo vệ ở ~98.5%** trước hạn để tránh chạy lố 100% giờ kế hoạch.
+- **Chống trùng comment & xử lý trạng thái chuẩn CDS:** kiểm tra `GetTaskComment` trước khi gọi `AddTaskComment`; tự bật `DoingTask` trước `DoneTask` nếu task đang tạm dừng; nhận đúng cả `status_id = 10` (chờ đánh giá) và `status_id = 3` (đã đánh giá); tự gỡ task xong khỏi hàng đợi.
+- **Ghi chú riêng & ETA:** hỗ trợ sắp xếp hàng đợi (`↑`/`↓`), ghi chú hoàn thành riêng theo từng task (biến mẫu `{{code}}`, `{{task_name}}`), hiển thị thời gian dự kiến chạm ngưỡng (ETA), cảnh báo mốc `80% / 90% / 95%` trên cả Local lẫn Worker.
+- **Bền vững với giới hạn 10 req/s & CAS OTP:** retry tự động HTTP `429`, chuẩn hóa Unicode NFC cho `GetTaskLog`, tự đồng bộ `cdsToken` ngay khi đăng nhập `cds.hcmict.io` (không cần F5), giữ lại token `execution` mới nếu nhập nhầm OTP, khung giờ yên tĩnh `21:00–07:00` và cooldown chống spam OTP/lỗi.
+- **Bảo mật & UI:** xác thực hằng thời gian `SYNC_KEY`, bảo vệ webhook Telegram bằng `secret_token`, thanh thông báo dùng chung trên mọi tab, bảng trạng thái Worker chi tiết (`/admin/status`), và bộ logo/icon CDS Task mới.
+
+## 3 tab chính
+
+- **Task:** danh sách task đang thực hiện, nút Chạy/Dừng từng task, tick đưa vào hàng đợi theo thứ tự (có `↑`/`↓`), ghi chú riêng (`✎`), ETA chạm ngưỡng, nút **Gỡ khóa đóng** nếu cần.
+- **Script:** editor script như Tampermonkey, lưu/bật/tắt/khôi phục gốc, chạy trên `cds.hcmict.io` và `id.vnpt.com.vn`. Trình duyệt có thể yêu cầu bật *Cho phép user script* trong chi tiết addon.
+- **Cloudflare:** đồng bộ cấu hình/hàng đợi/script/phiên CDS lên Worker riêng, kiểm tra trạng thái Worker chi tiết (`/admin/status`), đẩy phiên CDS thủ công và đặt webhook Telegram kèm `secret_token`.
 
 ## Tải addon
 
@@ -14,26 +23,62 @@ Lần đầu vẫn phải mở `https://cds.hcmict.io` và đăng nhập CDS bì
 - Edge: https://github.com/Vinhdo5885/cds-task-addon/releases/latest/download/CDS-Task-Edge.zip
 - Cốc Cốc: https://github.com/Vinhdo5885/cds-task-addon/releases/latest/download/CDS-Task-CocCoc.zip
 
-Giải nén ZIP, mở trang extensions của trình duyệt, bật Developer mode, chọn Load unpacked và chọn thư mục vừa giải nén.
+Giải nén ZIP, mở trang extensions của trình duyệt, bật **Developer mode**, chọn **Load unpacked** và chọn thư mục vừa giải nén.
 
 ## Mỗi người tự tạo Worker riêng
 
-Không dùng chung Worker của người khác. Mỗi người tự tạo Worker trên tài khoản Cloudflare của mình, vì Worker giữ cấu hình, hàng đợi và thông tin đăng nhập CDS/Telegram của chính người đó trong KV riêng.
+Không dùng chung Worker của người khác. Mỗi người tự tạo Worker trên tài khoản Cloudflare của mình, vì Worker giữ cấu hình, hàng đợi và phiên CDS/Telegram riêng trong KV `STATE`.
 
-**Bước 1.** Vào Cloudflare → Workers & Pages → Create Worker, đặt tên tùy ý, ví dụ `cds-task`.
+### Cách 1: Copy-paste trên Cloudflare Dashboard
 
-**Bước 2.** Mở `worker/worker.js` trong repo này, chép toàn bộ nội dung, dán đè code mẫu của Worker rồi Deploy.
+1. Vào **Cloudflare → Workers & Pages → Create Worker**, đặt tên tùy ý (vd `cds-task`).
+2. Mở `worker/worker.js` trong repo này, chép toàn bộ nội dung dán đè code mẫu rồi **Deploy**. (File này tự chứa 100%, không cần npm.)
+3. Tạo KV namespace (vd `cds-task-state`), vào **Settings → Bindings**, thêm binding tên đúng là `STATE` trỏ tới KV vừa tạo.
+4. Vào **Settings → Variables and secrets**, thêm secret bắt buộc:
+   - `SYNC_KEY`: chuỗi bí mật dài, khó đoán (trùng với ô *Sync key* trong addon).
+   - **Khuyến nghị đặt trong Secrets** (Worker ưu tiên Secrets hơn giá trị đồng bộ từ addon): `CDS_USERNAME` (Email đăng nhập VNPT), `CDS_PASSWORD` (Mật khẩu VNPT), `CDS_USER_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+   - **Tùy chọn:** `TG_WEBHOOK_SECRET`, `CDS_API_KEY`.
+5. Vào **Settings → Triggers**, thêm Cron Trigger `* * * * *`.
+6. Mở `https://<ten-worker>.<tai-khoan>.workers.dev/health` thấy `{"ok":true,...,"version":"0.12-test"}` là Worker đã chạy.
 
-**Bước 3.** Tạo một KV namespace, ví dụ `cds-task-state`, rồi vào Settings của Worker → Bindings, thêm binding tên đúng là `STATE` trỏ tới KV vừa tạo.
+### Cách 2: Deploy bằng Wrangler CLI (`worker/wrangler.jsonc`)
 
-**Bước 4.** Vào Settings của Worker → Variables and secrets, thêm secret tên `SYNC_KEY` với một khóa bí mật tự nghĩ, dài và khó đoán. Khóa này phải trùng với ô Sync key trong addon.
+File `worker/wrangler.jsonc` đã cấu hình sẵn `compatibility_date`, Cron `* * * * *`, và `observability` (Workers Logs & Traces):
 
-**Bước 5.** Vào Settings của Worker → Triggers, thêm Cron Trigger `* * * * *` để Worker kiểm tra task mỗi phút.
+```bash
+cd worker
+npx wrangler kv namespace create STATE
+# Dán id KV vừa tạo vào worker/wrangler.jsonc
+npx wrangler secret put SYNC_KEY
+npx wrangler secret put CDS_USERNAME
+npx wrangler secret put CDS_PASSWORD
+npx wrangler secret put CDS_USER_ID
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler deploy
+```
 
-**Bước 6.** Mở địa chỉ Worker của bạn cộng thêm `/health`, ví dụ `https://cds-task.<tên-của-bạn>.workers.dev/health`. Thấy `{"ok":true,...}` là Worker đã chạy.
+## Kết nối addon & Telegram
 
-**Bước 7.** Sau khi điền Telegram Bot token và Worker URL trong addon, bấm **Đặt webhook Telegram** ở tab Cloudflare. Addon tự gọi Telegram đặt webhook về địa chỉ Worker của bạn cộng thêm `/telegram` để Worker nhận được tin OTP bạn trả lời, và báo thành công hoặc lỗi ngay trong addon.
+1. Mở addon, bấm biểu tượng bánh răng **⚙** để cấu hình:
+   - Chọn **Chế độ chạy tự động** (*Trình duyệt (Local)* hoặc *Cloudflare Worker (24/7)*).
+   - Điền *Email đăng nhập VNPT*, *Mật khẩu VNPT*, *CDS User ID*, *Bot token*, *Chat ID* (có thể để trống các trường đã đặt trong Cloudflare Secrets).
+   - Điền *Worker URL* và *Sync key* (trùng `SYNC_KEY`).
+2. Bấm **Lưu + đồng bộ Cloudflare**. Nếu đang đăng nhập sẵn `cds.hcmict.io`, addon tự gửi kèm phiên CDS sang Worker.
+3. Ở tab **Cloudflare**, bấm **Đặt webhook Telegram** (addon tự tạo và đồng bộ `secret_token` lên Worker rồi gọi Telegram `setWebhook` kèm `secret_token`).
 
-**Bước 8.** Mở addon, điền tài khoản CDS, CDS User ID, Telegram Bot token và Chat ID. Ở tab Cloudflare, dán Worker URL của chính bạn và Sync key ở Bước 4, rồi bấm **Đồng bộ lên Cloudflare**.
+## Lệnh Telegram 2 chiều
 
-*Lưu ý:* thông tin đăng nhập CDS và Telegram bạn nhập trong addon được đồng bộ lên KV của Worker riêng của bạn để Worker đăng nhập lại và gửi Telegram khi máy đã đóng. Chỉ đồng bộ lên Worker của chính bạn, không dán Worker URL của người khác, không chia sẻ Sync key, bot token hay mật khẩu CDS cho bất kỳ ai.
+Khi đã đặt webhook Telegram, bạn có thể nhắn trực tiếp cho bot:
+
+| Lệnh | Tác dụng |
+|---|---|
+| `OTP 123456` | Gửi mã OTP sau khi Worker yêu cầu đăng nhập lại |
+| `/login` | Chủ động khởi tạo đăng nhập CAS xin OTP mới |
+| `/status` | Xem danh sách task đang thực hiện, %, giờ và ETA |
+| `/start <mã>` | Chạy task theo mã hoặc ID (không toggle nhầm nếu đang chạy) |
+| `/pause <mã>` | Tạm dừng task theo mã hoặc ID |
+| `/done <mã>` | Ghi nội dung và báo hoàn thành task ngay |
+| `/help` | Hiện danh sách lệnh |
+
+*Lưu ý bảo mật:* không dán Worker URL của người khác, không chia sẻ `SYNC_KEY`, bot token, mật khẩu VNPT hay file HAR chứa dữ liệu phiên.

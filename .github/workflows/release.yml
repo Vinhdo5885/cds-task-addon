@@ -10,10 +10,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Đóng 3 ZIP Chrome/Edge/Cốc Cốc
+      - name: Kiểm tra version và đóng 3 ZIP Chrome/Edge/Cốc Cốc
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('manifest.json'))['version_name'])")
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" != "v${VERSION}" ]; then
+            echo "Lỗi: Git tag (${{ github.ref_name }}) không khớp manifest.json version_name (v${VERSION})" >&2
+            exit 1
+          fi
           mkdir -p dist
           for B in Chrome Edge CocCoc; do
             zip -r "dist/CDS-Task-$B.zip" manifest.json panel.html panel.css panel.js background.js content.js logo.png icons
