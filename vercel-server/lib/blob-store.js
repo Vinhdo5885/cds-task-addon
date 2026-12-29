@@ -41,16 +41,13 @@ export function createBlobStateStore(env = process.env) {
       }
     },
 
-    async writeDoc(doc, etag) {
+    async writeDoc(doc) {
       const options = {
         access: 'private',
         allowOverwrite: true,
         addRandomSuffix: false,
         contentType: 'application/json',
       };
-      if (etag) {
-        options.ifMatch = etag;
-      }
       const res = await put(STATE_BLOB_PATH, JSON.stringify(doc), options);
       return { etag: res?.etag || null };
     },
