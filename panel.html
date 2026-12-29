@@ -20,6 +20,12 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <div id="mainView">
+    <div id="healthBar" class="healthBar">
+      <button type="button" id="pillCds" class="pill warn" title="Mở cds.hcmict.io hoặc kiểm tra lại phiên"><i></i>CDS: Chưa đăng nhập</button>
+      <button type="button" id="pillWorker" class="pill muted" title="Chuyển tới tab Cloudflare"><i></i>Worker: Chưa nối</button>
+      <button type="button" id="pillTg" class="pill warn" title="Mở cấu hình Telegram"><i></i>TG: Chưa cấu hình</button>
+    </div>
+
     <nav>
       <button data-tab="task" class="on">Task</button>
       <button data-tab="script">Script</button>
@@ -55,13 +61,27 @@
         </label>
         <p class="note">Tick task để đưa vào hàng đợi theo thứ tự tick. Dùng nút ↑ ↓ để đổi thứ tự và nút ✎ để nhập ghi chú hoàn thành riêng.</p>
 
+        <div id="taskFilters" class="filters" role="tablist" aria-label="Lọc danh sách task">
+          <button type="button" class="filterBtn on" data-filter="all">Tất cả (0)</button>
+          <button type="button" class="filterBtn" data-filter="run">Đang chạy (0)</button>
+          <button type="button" class="filterBtn" data-filter="queue">Hàng đợi (0)</button>
+        </div>
+
         <div id="taskList"></div>
-        <pre id="log"></pre>
+
+        <details class="logBox">
+          <summary>Nhật ký kỹ thuật (JSON)</summary>
+          <pre id="log"></pre>
+        </details>
       </section>
 
       <section id="tab-script">
         <div class="editorHead">
-          <div><strong>user-script.js</strong><span>CDS + CAS</span></div>
+          <div class="editorTitle">
+            <strong>user-script.js</strong>
+            <span>CDS + CAS</span>
+            <span id="scriptBadge" class="scriptBadge off">Đang tắt</span>
+          </div>
           <button id="copyScript">Copy</button>
         </div>
         <div class="editor">
@@ -108,23 +128,13 @@
     </div>
 
     <div class="card">
-      <h2>Chế độ chạy &amp; đồng bộ phiên</h2>
+      <h2>Chế độ chạy</h2>
       <label>
         Nơi chạy tự động (chỉ chọn 1 để tránh đóng trùng)
         <select id="runMode">
           <option value="local">Trình duyệt (Local)</option>
           <option value="worker">Cloudflare Worker (24/7)</option>
         </select>
-      </label>
-      <label class="switch">
-        <input id="autoSyncToken" type="checkbox" checked>
-        <span></span>
-        Tự đồng bộ phiên CDS lên Worker khi đăng nhập web
-      </label>
-      <label class="switch">
-        <input id="quietHours" type="checkbox" checked>
-        <span></span>
-        Tránh tự xin OTP ban đêm (21:00–07:00)
       </label>
     </div>
 
@@ -135,42 +145,92 @@
         <span></span>
         Tự ghi nội dung + báo hoàn thành
       </label>
-      <label class="switch">
-        <input id="closeOnEndDate" type="checkbox">
-        <span></span>
-        Chờ đến ngày kết thúc (tự tạm dừng bảo vệ ở 98.5% để tránh lố giờ)
+      <label>
+        Ngưỡng % đóng task
+        <input id="percent" type="number" min="1" max="100" value="99">
       </label>
-      <div class="grid">
-        <label>Ngưỡng % đóng task<input id="percent" type="number" min="1" max="100" value="99"></label>
-        <label>Giờ đóng (khi bật chờ ngày kết thúc)<input id="closeTime" type="time" value="17:00"></label>
-      </div>
       <label>
         Nội dung đã thực hiện mặc định
         <textarea id="content" placeholder="Ví dụ: Đã hoàn thành {{code}} - {{task_name}}"></textarea>
       </label>
-      <p class="note">Mặc định tắt “Chờ đến ngày kết thúc” để task đóng ngay khi chạm ngưỡng %. Hỗ trợ biến <code>{{code}}</code> và <code>{{task_name}}</code>.</p>
+      <p class="note">Mặc định đóng ngay khi chạm ngưỡng %. Hỗ trợ biến <code>{{code}}</code> và <code>{{task_name}}</code>.</p>
     </div>
 
-    <div class="card">
-      <h2>Tài khoản CDS</h2>
+    <div class="card" id="cardCds">
+      <div class="cardHead">
+        <h2>Tài khoản CDS</h2>
+        <span id="workerCredsBadge" class="inlineBadge ok" hidden>Đã cấu hình trên Worker</span>
+      </div>
       <p class="note">Có thể để trống nếu đã cấu hình trong Cloudflare Secrets.</p>
       <label>Email đăng nhập VNPT<input id="cdsUsername" type="email" autocomplete="username" placeholder="ten@vnpt.vn"></label>
-      <label>Mật khẩu VNPT<input id="cdsPassword" type="password" autocomplete="current-password"></label>
+      <label>
+        Mật khẩu VNPT
+        <div class="pwWrap">
+          <input id="cdsPassword" type="password" autocomplete="current-password">
+          <button type="button" class="eyeBtn" data-eye="cdsPassword" aria-label="Hiện hoặc ẩn mật khẩu">👁</button>
+        </div>
+      </label>
       <label>CDS User ID<input id="cdsUserId" inputmode="numeric" placeholder="Tự lấy khi đăng nhập CDS"></label>
-      <label>CDS API Key (tùy chọn)<input id="cdsApiKey" type="password" autocomplete="off" placeholder="Để trống nếu không cần"></label>
     </div>
 
-    <div class="card">
-      <h2>Telegram</h2>
-      <label>Bot token<input id="tgToken" type="password" autocomplete="off"></label>
+    <div class="card" id="cardTelegram">
+      <div class="cardHead">
+        <h2>Telegram</h2>
+        <span id="workerTgBadge" class="inlineBadge ok" hidden>Đã cấu hình trên Worker</span>
+      </div>
+      <label>
+        Bot token
+        <div class="pwWrap">
+          <input id="tgToken" type="password" autocomplete="off">
+          <button type="button" class="eyeBtn" data-eye="tgToken" aria-label="Hiện hoặc ẩn bot token">👁</button>
+        </div>
+      </label>
       <label>Chat ID<input id="tgChat" inputmode="numeric"></label>
+      <div class="row">
+        <button type="button" id="testTelegram">Test gửi Telegram</button>
+      </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="cardWorker">
       <h2>Cloudflare Worker</h2>
       <label>Worker URL<input id="workerUrl" placeholder="https://cds-task.xxx.workers.dev"></label>
-      <label>Sync key<input id="syncKey" type="password" autocomplete="off"></label>
+      <label>
+        Sync key
+        <div class="pwWrap">
+          <input id="syncKey" type="password" autocomplete="off">
+          <button type="button" class="eyeBtn" data-eye="syncKey" aria-label="Hiện hoặc ẩn sync key">👁</button>
+        </div>
+      </label>
     </div>
+
+    <details class="card advBox">
+      <summary>Tùy chọn nâng cao (chờ hạn, giờ yên tĩnh, API key)</summary>
+      <div class="advBody">
+        <label class="switch">
+          <input id="closeOnEndDate" type="checkbox">
+          <span></span>
+          Chờ đến ngày kết thúc (tự tạm dừng bảo vệ ở 98.5% để tránh lố giờ)
+        </label>
+        <label>Giờ đóng (khi bật chờ ngày kết thúc)<input id="closeTime" type="time" value="17:00"></label>
+        <label class="switch">
+          <input id="autoSyncToken" type="checkbox" checked>
+          <span></span>
+          Tự đồng bộ phiên CDS lên Worker khi đăng nhập web
+        </label>
+        <label class="switch">
+          <input id="quietHours" type="checkbox" checked>
+          <span></span>
+          Tránh tự xin OTP ban đêm (21:00–07:00)
+        </label>
+        <label>
+          CDS API Key (tùy chọn)
+          <div class="pwWrap">
+            <input id="cdsApiKey" type="password" autocomplete="off" placeholder="Để trống nếu không cần">
+            <button type="button" class="eyeBtn" data-eye="cdsApiKey" aria-label="Hiện hoặc ẩn API key">👁</button>
+          </div>
+        </label>
+      </div>
+    </details>
 
     <div class="row sticky">
       <button id="saveSettings" class="primary">Lưu cấu hình</button>

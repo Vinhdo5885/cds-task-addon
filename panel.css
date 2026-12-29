@@ -43,7 +43,7 @@ h1 {
 
 h2 {
   font-size: 14px;
-  margin: 0 0 8px;
+  margin: 0;
 }
 
 code {
@@ -71,6 +71,64 @@ code {
   background: #35d9ff;
   margin-right: 5px;
   box-shadow: 0 0 10px #35d9ff;
+}
+
+.healthBar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pill {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #151f32cc;
+  border: 1px solid #ffffff22;
+  color: #c6d7eb;
+  white-space: nowrap;
+}
+
+.pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #64748b;
+  flex: none;
+}
+
+.pill.ok {
+  border-color: #34d39955;
+  color: #a7f3d0;
+  background: #0d2b24cc;
+}
+
+.pill.ok i {
+  background: #34d399;
+  box-shadow: 0 0 6px #34d399;
+}
+
+.pill.warn {
+  border-color: #f59e0b55;
+  color: #fde68a;
+  background: #2b1f0bcc;
+}
+
+.pill.warn i {
+  background: #f59e0b;
+  box-shadow: 0 0 6px #f59e0b;
+}
+
+.pill.muted {
+  border-color: #ffffff1f;
+  color: #94a3b8;
 }
 
 .toast {
@@ -148,7 +206,8 @@ button:disabled {
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+summary:focus-visible {
   outline: 2px solid #35d9ff;
   outline-offset: 2px;
 }
@@ -182,6 +241,28 @@ section.on {
   margin-bottom: 11px;
   backdrop-filter: blur(20px);
   box-shadow: 0 14px 35px #0006;
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.inlineBadge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.inlineBadge.ok {
+  background: #0d2b24;
+  color: #6ee7b7;
+  border: 1px solid #34d39955;
 }
 
 .summary {
@@ -221,6 +302,38 @@ section.on {
   background: linear-gradient(90deg, #35d9ff, #796bff);
   border-radius: 99px;
   transition: width 0.3s;
+}
+
+.progress i.warn,
+.miniProgress i.warn {
+  background: linear-gradient(90deg, #f59e0b, #fb923c);
+}
+
+.progress i.hot,
+.miniProgress i.hot {
+  background: linear-gradient(90deg, #fb7185, #ef4444);
+}
+
+.filters {
+  display: flex;
+  gap: 6px;
+  margin: 10px 0 6px;
+}
+
+.filterBtn {
+  flex: 1;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  border-color: #ffffff1f;
+  background: #101827cc;
+  color: #a9bcd4;
+}
+
+.filterBtn.on {
+  background: #1f3b66;
+  border-color: #35d9ff88;
+  color: #eaf5ff;
 }
 
 .cloudDetails {
@@ -273,6 +386,38 @@ textarea {
   resize: vertical;
 }
 
+.pwWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-top: 5px;
+}
+
+.pwWrap input {
+  margin-top: 0;
+  padding-right: 40px;
+}
+
+.eyeBtn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+.eyeBtn:hover {
+  background: #ffffff14;
+  color: #eaf5ff;
+}
+
 .switch {
   display: flex;
   align-items: center;
@@ -322,6 +467,32 @@ textarea {
   margin-top: 10px;
 }
 
+.logBox,
+.advBox {
+  margin-top: 10px;
+}
+
+.logBox summary,
+.advBox summary {
+  cursor: pointer;
+  color: #a9bcd4;
+  font-size: 12px;
+  font-weight: 600;
+  user-select: none;
+  padding: 4px 0;
+}
+
+.advBox summary {
+  font-size: 13px;
+  color: #dbeafe;
+}
+
+.advBody {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #ffffff14;
+}
+
 pre#log {
   white-space: pre-wrap;
   word-break: break-word;
@@ -333,6 +504,7 @@ pre#log {
   border: 1px solid #ffffff14;
   border-radius: 12px;
   padding: 9px;
+  margin: 6px 0 0;
 }
 
 .note {
@@ -352,10 +524,35 @@ pre#log {
   padding: 9px 12px;
 }
 
+.editorTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .editorHead span {
   color: #8496ad;
-  margin-left: 8px;
   font-size: 12px;
+}
+
+.scriptBadge {
+  font-size: 10.5px !important;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.scriptBadge.ok {
+  background: #0d2b24;
+  color: #6ee7b7 !important;
+  border: 1px solid #34d39966;
+}
+
+.scriptBadge.off {
+  background: #1e293b;
+  color: #94a3b8 !important;
+  border: 1px solid #ffffff22;
 }
 
 .editor {
@@ -462,6 +659,22 @@ pre#log {
   margin: 0;
 }
 
+.miniProgress {
+  height: 5px;
+  margin-top: 6px;
+  background: #ffffff16;
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.miniProgress i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #35d9ff, #398bff);
+  border-radius: 99px;
+  transition: width 0.3s;
+}
+
 .taskActions {
   display: flex;
   flex-direction: column;
@@ -473,6 +686,20 @@ pre#log {
   min-width: 60px;
   padding: 6px 9px;
   font-size: 12px;
+}
+
+.btnStart {
+  background: linear-gradient(135deg, #10b981, #059669);
+  border-color: #34d39988;
+  color: #fff;
+  font-weight: 600;
+}
+
+.btnPause {
+  background: #331c18;
+  border-color: #fb923c88;
+  color: #fed7aa;
+  font-weight: 600;
 }
 
 .miniRow {
