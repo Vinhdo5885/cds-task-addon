@@ -9,10 +9,14 @@ import worker, {
   extractForm,
   verifySecret,
   getLatestRunningStartMs,
+  normalizeApiBase,
+  resolveApiBase,
   check,
   startLogin,
   completeLogin,
 } from '../worker/worker.js';
+import { GET as relayHealthGet } from '../vercel-relay/api/health.js';
+import { GET as relayGet, POST as relayPost } from '../vercel-relay/api/cds.js';
 
 function createMemoryKV(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -714,5 +718,269 @@ describe('Worker HTTP endpoints & scheduled logic', () => {
     await ctx.flush();
     const last = JSON.parse(await STATE.get('lastCheck'));
     assert.equal(last.count, 0);
+  });
+
+  it('uses Vercel relay cdsApiBase and X-Relay-Key across check, startLogin, completeLogin, and /admin/status', async () => {
+    const STATE = createMemoryKV({
+      cdsToken: 'tok',
+      cdsUserId: '777',
+      config: JSON.stringify({
+        settings: {
+          cdsApiBase: 'https://relay.example.vercel.app/api/cds',
+          quietHours: false,
+        },
+        credentials: {
+          username: 'demo@vnpt.vn',
+          password: 'pw',
+          telegramToken: 'bot',
+          telegramChatId: '555',
+        },
+      }),
+    });
+    const env = { STATE, SYNC_KEY: 'relay-secret-1' };
+    const seen = [];
+
+    assert.equal(normalizeApiBase('https://relay.example.vercel.app/api/cds'), 'https://relay.example.vercel.app/api/cds/');
+    assert.equal(resolveApiBase(env, JSON.parse(await STATE.get('config'))), 'https://relay.example.vercel.app/api/cds/');
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const headers = new Headers(init.headers || {});
+      seen.push({ url: u, relayKey: headers.get('x-relay-key') });
+
+      if (u.startsWith('https://api.telegram.org/')) return jsonResp({ ok: true });
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        return jsonResp({ success: true, data: { doing_assignee_task: [] } });
+      }
+      if (u.includes('redirect-sso')) {
+        return jsonResp({
+          success: true,
+          data: 'https://id.vnpt.com.vn/cas/login?service=https%3A%2F%2Fcds.hcmict.io',
+        });
+      }
+      if (u.startsWith('https://id.vnpt.com.vn/cas/login')) {
+        const body = String(init.body || '');
+        if ((init.method || 'GET') === 'GET') {
+          return htmlResp('<form action="/cas/login"><input name="username"><input name="password"><input name="execution" value="e1"><input name="_eventId" value="submit"></form>');
+        }
+        if (body.includes('username=')) {
+          return htmlResp('<form action="/cas/login"><input name="validate_pass_otp"><input name="execution" value="e2"><input name="_eventId" value="submit"></form>');
+        }
+        return new Response('', {
+          status: 302,
+          headers: { Location: 'https://cds.hcmict.io?ticket=ST-RELAY' },
+        });
+      }
+      if (u.includes('login-sso')) {
+        return jsonResp({ success: true, data: { token: 'tok-relayed', user: { user_id: 777 } } });
+      }
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    await check(env);
+    await startLogin(env, JSON.parse(await STATE.get('config')), { force: true });
+    await completeLogin(env, JSON.parse(await STATE.get('config')), '123456');
+
+    const relayHits = seen.filter((s) => s.url.startsWith('https://relay.example.vercel.app/api/cds/'));
+    assert.equal(relayHits.length, 3);
+    assert.ok(relayHits.every((h) => h.relayKey === 'relay-secret-1'));
+
+    const statusResp = await worker.fetch(
+      new Request('https://w.example.workers.dev/admin/status', {
+        headers: { Authorization: 'Bearer relay-secret-1' },
+      }),
+      env
+    );
+    const statusJson = await statusResp.json();
+    assert.equal(statusJson.usingRelay, true);
+  });
+
+  it('notifyNewTasks seeds silently then alerts on new tasks; autoStartNew runs state=new only when idle', async () => {
+    const STATE = createMemoryKV({
+      cdsToken: 'tok',
+      cdsUserId: '777',
+      config: JSON.stringify({
+        settings: {
+          notifyNewTasks: true,
+          autoStartNew: true,
+          autoNext: false,
+        },
+        credentials: { telegramToken: 'bot', telegramChatId: '555' },
+      }),
+    });
+    const env = { STATE };
+    const tgMessages = [];
+    const doingCalls = [];
+    let currentTasks = [
+      {
+        task_id: 501,
+        code: '000.501',
+        task_name: 'Paused task',
+        assignee_id: 777,
+        status_id: 2,
+        running_flag: 2,
+        actual_execution_time: 5,
+        planned_duration_time: 24,
+        schedule_end: '30/12/2026',
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://api.telegram.org/')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return jsonResp({ ok: true });
+      }
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        return jsonResp({ success: true, data: { doing_assignee_task: currentTasks } });
+      }
+      if (u.includes('GetTaskLog')) return jsonResp({ success: true, data: [] });
+      if (u.includes('DoingTask')) {
+        doingCalls.push(JSON.parse(init.body).task_id);
+        return jsonResp({ success: true, data: '1' });
+      }
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    // First check seeds knownTasks silently and MUST NOT auto-start paused task 501
+    await check(env);
+    assert.equal(tgMessages.length, 0);
+    assert.deepEqual(doingCalls, []);
+
+    // Second check sees new tasks 502 (due 05/01) and 503 (due 02/01) -> alerts both, starts 503 (earliest)
+    currentTasks = [
+      ...currentTasks,
+      {
+        task_id: 502,
+        code: '000.502',
+        task_name: 'Later task',
+        assignee_id: 777,
+        status_id: 0,
+        running_flag: 0,
+        actual_execution_time: 0,
+        planned_duration_time: 24,
+        schedule_end: '05/01/2027',
+      },
+      {
+        task_id: 503,
+        code: '000.503',
+        task_name: 'Earlier task',
+        assignee_id: 777,
+        status_id: 0,
+        running_flag: 0,
+        actual_execution_time: 0,
+        planned_duration_time: 24,
+        schedule_end: '02/01/2027',
+      },
+    ];
+    await check(env);
+    assert.ok(tgMessages.some((m) => m.includes('Có task mới được giao') && m.includes('000.502')));
+    assert.ok(tgMessages.some((m) => m.includes('Có task mới được giao') && m.includes('000.503')));
+    assert.deepEqual(doingCalls, [503]);
+
+    // Third check with task 503 already running -> MUST NOT start task 502
+    currentTasks = currentTasks.map((t) =>
+      t.task_id === 503 ? { ...t, status_id: 2, running_flag: 1 } : t
+    );
+    await check(env);
+    assert.deepEqual(doingCalls, [503]);
+  });
+});
+
+describe('Vercel API Relay handlers', () => {
+  const realFetch = globalThis.fetch;
+  const realRelayKey = process.env.RELAY_KEY;
+  const realSyncKey = process.env.SYNC_KEY;
+
+  beforeEach(() => {
+    delete process.env.RELAY_KEY;
+    delete process.env.SYNC_KEY;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    if (realRelayKey !== undefined) process.env.RELAY_KEY = realRelayKey;
+    else delete process.env.RELAY_KEY;
+    if (realSyncKey !== undefined) process.env.SYNC_KEY = realSyncKey;
+    else delete process.env.SYNC_KEY;
+  });
+
+  it('health endpoint returns ok and 0.12-test', async () => {
+    const res = await relayHealthGet();
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.service, 'cds-vercel-relay');
+    assert.equal(data.version, '0.12-test');
+  });
+
+  it('cds relay enforces RELAY_KEY, blocks invalid paths, and forwards GET/POST properly', async () => {
+    const r500 = await relayGet(new Request('https://relay.vercel.app/api/cds?__path=work/Task/GetTaskInfo'));
+    assert.equal(r500.status, 500);
+
+    process.env.RELAY_KEY = 'secret-relay';
+    const r401 = await relayGet(
+      new Request('https://relay.vercel.app/api/cds?__path=work/Task/GetTaskInfo', {
+        headers: { 'x-relay-key': 'wrong' },
+      })
+    );
+    assert.equal(r401.status, 401);
+
+    const r400Traversal = await relayGet(
+      new Request('https://relay.vercel.app/api/cds?__path=../evil', {
+        headers: { 'x-relay-key': 'secret-relay' },
+      })
+    );
+    assert.equal(r400Traversal.status, 400);
+
+    const r400Url = await relayGet(
+      new Request('https://relay.vercel.app/api/cds?__path=https://evil.test/x', {
+        headers: { 'x-relay-key': 'secret-relay' },
+      })
+    );
+    assert.equal(r400Url.status, 400);
+
+    const captured = [];
+    globalThis.fetch = async (url, init = {}) => {
+      captured.push({
+        url: String(url),
+        method: init.method,
+        body: init.body,
+        auth: new Headers(init.headers).get('authorization'),
+        apiKey: new Headers(init.headers).get('x-api-key'),
+      });
+      return jsonResp({ success: true, data: '1' });
+    };
+
+    const rGet = await relayGet(
+      new Request('https://relay.vercel.app/api/cds?__path=work/TaskLog/GetTaskLog&taskId=123&t=456', {
+        headers: {
+          'x-relay-key': 'secret-relay',
+          Authorization: 'Bearer mock-tok',
+          'x-api-key': 'mock-api-key',
+        },
+      })
+    );
+    assert.equal(rGet.status, 200);
+    assert.equal(captured[0].url, 'https://api_cds.hcmict.io/api/work/TaskLog/GetTaskLog?taskId=123&t=456');
+    assert.equal(captured[0].method, 'GET');
+    assert.equal(captured[0].auth, 'Bearer mock-tok');
+    assert.equal(captured[0].apiKey, 'mock-api-key');
+
+    const rPost = await relayPost(
+      new Request('https://relay.vercel.app/api/cds/work/Task/DoingTask?t=789', {
+        method: 'POST',
+        headers: {
+          'x-relay-key': 'secret-relay',
+          Authorization: 'Bearer mock-tok',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ task_id: 123 }),
+      })
+    );
+    assert.equal(rPost.status, 200);
+    assert.equal(captured[1].url, 'https://api_cds.hcmict.io/api/work/Task/DoingTask?t=789');
+    assert.equal(captured[1].method, 'POST');
+    assert.equal(captured[1].body, '{"task_id":123}');
   });
 });

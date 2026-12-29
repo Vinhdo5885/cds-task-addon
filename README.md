@@ -8,6 +8,8 @@ Addon Chrome/Edge/Cốc Cốc hỗ trợ theo dõi task CDS HCM, cảnh báo Tel
 - **Đóng ngay khi chạm ngưỡng % (mặc định):** tắt mặc định *Chờ đến ngày kết thúc* để task đóng ngay khi chạm ngưỡng (vd `99%`). Nếu bật *Chờ đến ngày kết thúc*, hệ thống so sánh đúng ngày ISO (`schedule_ed` / `DD/MM/YYYY`) và **tự tạm dừng bảo vệ ở ~98.5%** trước hạn để tránh chạy lố 100% giờ kế hoạch.
 - **Chống trùng comment & xử lý trạng thái chuẩn CDS:** kiểm tra `GetTaskComment` trước khi gọi `AddTaskComment`; tự bật `DoingTask` trước `DoneTask` nếu task đang tạm dừng; nhận đúng cả `status_id = 10` (chờ đánh giá) và `status_id = 3` (đã đánh giá); tự gỡ task xong khỏi hàng đợi.
 - **Ghi chú riêng & ETA:** hỗ trợ sắp xếp hàng đợi (`↑`/`↓`), ghi chú hoàn thành riêng theo từng task (biến mẫu `{{code}}`, `{{task_name}}`), hiển thị thời gian dự kiến chạm ngưỡng (ETA), cảnh báo mốc `80% / 90% / 95%` trên cả Local lẫn Worker.
+- **Tự quét & tự chạy task mới khi rảnh:** báo Telegram khi có task mới được giao (`notifyNewTasks`, mặc định bật) và tùy chọn **Tự chạy task mới được giao khi không có task nào đang chạy** (`autoStartNew`, ưu tiên hàng đợi đã tick trước).
+- **Khắc phục lỗi Cloudflare `HTTP 530 / error 1016` bằng Vercel Relay (`vercel-relay/`):** hỗ trợ chuyển tiếp lời gọi `api_cds.hcmict.io` qua Vercel Functions (zero-dependency Node.js) có xác thực hằng thời gian `X-Relay-Key`.
 - **Bền vững với giới hạn 10 req/s & CAS OTP:** retry tự động HTTP `429`, chuẩn hóa Unicode NFC cho `GetTaskLog`, tự đồng bộ `cdsToken` ngay khi đăng nhập `cds.hcmict.io` (không cần F5), giữ lại token `execution` mới nếu nhập nhầm OTP, khung giờ yên tĩnh `21:00–07:00` và cooldown chống spam OTP/lỗi.
 - **Bảo mật & UI:** xác thực hằng thời gian `SYNC_KEY`, bảo vệ webhook Telegram bằng `secret_token`, thanh thông báo dùng chung trên mọi tab, bảng trạng thái Worker chi tiết (`/admin/status`), và bộ logo/icon CDS Task mới.
 
@@ -57,6 +59,15 @@ npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
 npx wrangler deploy
 ```
+
+## Khắc phục lỗi `HTTP 530 / error code: 1016` trên Cloudflare Worker (Vercel Relay)
+
+Tên miền `api_cds.hcmict.io` có dấu gạch dưới (`_`) và đứng sau Cloudflare, nên `fetch()` trực tiếp từ Cloudflare Workers có thể trả về **`HTTP 530: error code: 1016`**. Thư mục `vercel-relay/` giải quyết triệt để lỗi này:
+
+1. Deploy thư mục `vercel-relay/` lên Vercel (qua GitHub Import chọn **Root Directory = `vercel-relay`** hoặc `npx vercel --prod` bên trong `vercel-relay/`).
+2. Thêm biến môi trường **`RELAY_KEY`** (khuyến nghị đặt trùng với `SYNC_KEY` của Worker) rồi Redeploy.
+3. Mở `https://<ten-app>.vercel.app/api/health` thấy `{"ok":true,"service":"cds-vercel-relay",...}` là xong.
+4. Trong addon → **⚙ Cấu hình → Cloudflare Worker**, dán `https://<ten-app>.vercel.app/api/cds` vào ô **URL Relay Vercel** (hoặc đặt secret `CDS_API_BASE` + `CDS_RELAY_KEY` trên Cloudflare Worker) → bấm **Lưu + đồng bộ Cloudflare**.
 
 ## Kết nối addon & Telegram
 

@@ -6,6 +6,7 @@ const DONE_LOCK_TTL_MS = 24 * 3600 * 1000;
 const PAUSE_LOCK_TTL_MS = 24 * 3600 * 1000;
 const ALERT_TTL_MS = 7 * 24 * 3600 * 1000;
 const SAFETY_PAUSE_PCT = 98.5;
+const MAX_KNOWN_TASKS = 200;
 const REQUEST_TIMEOUT_MS = 15000;
 const RETRY_DELAYS_MS = [1200, 2200];
 
@@ -302,6 +303,7 @@ async function checkTasks(forceReadOnly = false) {
       'notified',
       'doneLocks',
       'pausedLocks',
+      'knownTasks',
     ]);
     const settings = stored.settings || {};
     const uid = Number(cdsSession?.userId || settings.cdsUserId) || 0;
@@ -335,6 +337,16 @@ async function checkTasks(forceReadOnly = false) {
     const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
     const out = [];
     const taskErrors = [];
+    const stateMap = new Map();
+    let hasRunning = list.some((t) => stateOf(t) === 'run');
+    let knownTasks = Array.isArray(stored.knownTasks) ? stored.knownTasks.map(Number) : null;
+    let knownDirty = false;
+    const isInitialKnownSeed = knownTasks === null;
+    if (isInitialKnownSeed) {
+      knownTasks = [];
+      knownDirty = true;
+    }
+    const knownSet = new Set(knownTasks);
 
     for (const t of list) {
       const taskId = Number(t.task_id);
@@ -375,6 +387,19 @@ async function checkTasks(forceReadOnly = false) {
         scheduleEnd,
         eta,
       });
+      stateMap.set(taskId, state);
+
+      if (!knownSet.has(taskId)) {
+        knownSet.add(taskId);
+        knownTasks.push(taskId);
+        knownDirty = true;
+        if (!noAuto && !isInitialKnownSeed && settings.notifyNewTasks !== false && state !== 'done') {
+          await telegram(
+            `📌 Có task mới được giao:\n${t.code} – ${t.task_name || ''}\nHạn: ${scheduleEnd || 'chưa rõ'} · Kế hoạch: ${planned} giờ`,
+            settings
+          );
+        }
+      }
 
       try {
         if (!noAuto && running && planned > 0) {
@@ -413,6 +438,8 @@ async function checkTasks(forceReadOnly = false) {
             `⏸ Đã tạm dừng bảo vệ task chờ tới ngày kết thúc (${scheduleEnd || 'chưa rõ'} ${settings.closeTime || '17:00'})\n${taskLine(t, used, planned)}`,
             settings
           );
+          stateMap.set(taskId, 'pause');
+          hasRunning = [...stateMap.values()].some((stVal) => stVal === 'run');
           continue;
         }
 
@@ -464,7 +491,8 @@ async function checkTasks(forceReadOnly = false) {
 
             let nextMsg = '';
             if (settings.autoNext) {
-              const next = queue
+              const q = queue;
+              const next = q
                 .map((id) => list.find((y) => Number(y.task_id) === id))
                 .find((y) => y && Number(y.task_id) !== taskId && stateOf(y) !== 'run' && stateOf(y) !== 'done');
               if (next) {
@@ -472,10 +500,13 @@ async function checkTasks(forceReadOnly = false) {
                 if (String(x) !== '1') {
                   throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
                 }
+                stateMap.set(Number(next.task_id), 'run');
                 nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.task_name || ''}`;
               }
             }
 
+            stateMap.set(taskId, 'done');
+            hasRunning = Boolean(nextMsg) || [...stateMap.values()].some((stVal) => stVal === 'run');
             await telegram(`✅ Đã báo hoàn thành task\n${taskLine(t, used, planned)}${nextMsg}`, settings);
           } finally {
             inFlightDone.delete(taskId);
@@ -486,7 +517,51 @@ async function checkTasks(forceReadOnly = false) {
       }
     }
 
+    if (!noAuto && !hasRunning) {
+      try {
+        let candidate = null;
+        let reason = '';
+        if (settings.autoNext && queue.length) {
+          candidate = queue
+            .map((id) => out.find((y) => y.id === id))
+            .find((y) => y && (stateMap.get(y.id) || y.state) !== 'run' && (stateMap.get(y.id) || y.state) !== 'done') || null;
+          if (candidate) reason = 'queue';
+        }
+        if (!candidate && settings.autoStartNew) {
+          const newTasks = out
+            .filter((y) => (stateMap.get(y.id) || y.state) === 'new')
+            .sort((a, b) => {
+              const da = a.scheduleEnd || '9999-99-99';
+              const db = b.scheduleEnd || '9999-99-99';
+              if (da !== db) return da < db ? -1 : 1;
+              return a.id - b.id;
+            });
+          candidate = newTasks[0] || null;
+          if (candidate) reason = 'new';
+        }
+        if (candidate) {
+          const x = await api('work/Task/DoingTask', { task_id: candidate.id });
+          if (String(x) !== '1') {
+            throw new Error(`CDS không xác nhận chạy task ${candidate.code}`);
+          }
+          candidate.state = 'run';
+          candidate.running = true;
+          const endLabel = candidate.scheduleEnd || 'chưa rõ';
+          const msg =
+            reason === 'queue'
+              ? `▶ Đã tự chạy task trong hàng đợi:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
+              : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
+          await telegram(msg, settings);
+        }
+      } catch (autoErr) {
+        taskErrors.push('auto-start: ' + autoErr.message);
+      }
+    }
+
     const storagePatch = { notified, doneLocks, pausedLocks };
+    if (knownDirty) {
+      storagePatch.knownTasks = knownTasks.slice(-MAX_KNOWN_TASKS);
+    }
     if (queueChanged) {
       storagePatch.settings = { ...settings, queue };
     }

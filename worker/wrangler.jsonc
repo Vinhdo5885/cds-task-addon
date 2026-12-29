@@ -11,6 +11,8 @@
 //      npx wrangler secret put TELEGRAM_CHAT_ID
 //      npx wrangler secret put TG_WEBHOOK_SECRET   (optional)
 //      npx wrangler secret put CDS_API_KEY         (optional)
+//      npx wrangler secret put CDS_API_BASE        (optional, e.g. https://your-app.vercel.app/api/cds)
+//      npx wrangler secret put CDS_RELAY_KEY       (optional, defaults to SYNC_KEY)
 //   4. Deploy: npx wrangler deploy
 {
   "$schema": "node_modules/wrangler/config-schema.json",

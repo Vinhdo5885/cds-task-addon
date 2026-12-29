@@ -126,6 +126,8 @@ function settings() {
     quietHours: $('quietHours').checked,
     autoDone: $('autoDone').checked,
     autoNext: $('autoNext').checked,
+    autoStartNew: $('autoStartNew').checked,
+    notifyNewTasks: $('notifyNewTasks').checked,
     queue: queueState,
     taskNotes: taskNotesState,
     percent: Math.min(100, Math.max(1, Number($('percent').value) || 99)),
@@ -140,6 +142,7 @@ function settings() {
     cdsApiKey: $('cdsApiKey').value.trim(),
     workerUrl: $('workerUrl').value.trim().replace(/\/+$/, ''),
     syncKey: $('syncKey').value.trim(),
+    cdsApiBase: $('cdsApiBase').value.trim().replace(/\/+$/, ''),
   };
 }
 
@@ -417,6 +420,9 @@ async function syncToCloud(options = {}) {
       quietHours: v.quietHours,
       autoDone: v.autoDone,
       autoNext: v.autoNext,
+      autoStartNew: v.autoStartNew,
+      notifyNewTasks: v.notifyNewTasks,
+      cdsApiBase: v.cdsApiBase,
       queue: v.queue,
       taskNotes: v.taskNotes,
       percent: v.percent,
@@ -498,6 +504,7 @@ function renderCloudStatus(status) {
     ['Tài khoản CAS', status.hasCredentials ? 'Đã cấu hình ✅' : 'Thiếu ⚠'],
     ['Telegram Bot/Chat', status.hasTelegram ? 'Đã cấu hình ✅' : 'Thiếu ⚠'],
     ['Webhook secret', status.hasWebhookSecret ? 'Đã bảo vệ ✅' : 'Chưa bật'],
+    ['Relay API CDS', status.usingRelay ? 'Đang dùng Vercel Relay ✅' : 'Trực tiếp api_cds'],
     ['Trạng thái đăng nhập', status.loginStage || 'idle'],
     ['Tự đóng task', status.autoDone ? (status.closeOnEndDate ? 'Bật (chờ hạn)' : 'Bật (đóng ngay)') : 'Tắt'],
     ['Hàng đợi', `${status.queueCount ?? 0} task`],
@@ -570,6 +577,8 @@ async function load() {
   $('quietHours').checked = v.quietHours !== false;
   $('autoDone').checked = Boolean(v.autoDone);
   $('autoNext').checked = Boolean(v.autoNext);
+  $('autoStartNew').checked = Boolean(v.autoStartNew);
+  $('notifyNewTasks').checked = v.notifyNewTasks !== false;
   queueState = Array.isArray(v.queue) ? v.queue.map(Number) : [];
   taskNotesState = v.taskNotes && typeof v.taskNotes === 'object' ? { ...v.taskNotes } : {};
   $('percent').value = v.percent || 99;
@@ -584,6 +593,7 @@ async function load() {
   $('cdsApiKey').value = v.cdsApiKey || '';
   $('workerUrl').value = v.workerUrl || '';
   $('syncKey').value = v.syncKey || '';
+  $('cdsApiBase').value = v.cdsApiBase || '';
   $('script').value = s.script || DEFAULT_SCRIPT;
   if (s.lastCloudSyncAt) {
     $('cloudMeta').textContent = 'Đồng bộ gần nhất: ' + new Date(s.lastCloudSyncAt).toLocaleString('vi-VN');
@@ -701,6 +711,16 @@ $('autoNext').onchange = async () => {
     $('autoNext').checked
       ? 'Đã bật tự chạy task tiếp theo trong hàng đợi.'
       : 'Đã tắt tự chạy task tiếp theo.',
+    'ok'
+  );
+};
+
+$('autoStartNew').onchange = async () => {
+  await saveLocalSettings(true);
+  showToast(
+    $('autoStartNew').checked
+      ? 'Đã bật tự chạy task mới khi không có task nào đang chạy.'
+      : 'Đã tắt tự chạy task mới khi rảnh.',
     'ok'
   );
 };

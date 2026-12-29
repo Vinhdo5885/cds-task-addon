@@ -59,6 +59,11 @@
           <span></span>
           Tự chạy task tiếp theo trong hàng đợi khi task hiện tại hoàn thành
         </label>
+        <label class="switch">
+          <input id="autoStartNew" type="checkbox">
+          <span></span>
+          Tự chạy task mới được giao khi không có task nào đang chạy
+        </label>
         <p class="note">Tick task để đưa vào hàng đợi theo thứ tự tick. Dùng nút ↑ ↓ để đổi thứ tự và nút ✎ để nhập ghi chú hoàn thành riêng.</p>
 
         <div id="taskFilters" class="filters" role="tablist" aria-label="Lọc danh sách task">
@@ -201,6 +206,11 @@
           <button type="button" class="eyeBtn" data-eye="syncKey" aria-label="Hiện hoặc ẩn sync key">👁</button>
         </div>
       </label>
+      <label>
+        URL Relay Vercel (khắc phục lỗi 1016, tùy chọn)
+        <input id="cdsApiBase" placeholder="https://ten-app.vercel.app/api/cds">
+      </label>
+      <p class="note">Khi Worker Cloudflare gặp <code>HTTP 530 / error 1016</code> trên <code>api_cds.hcmict.io</code>, triển khai thư mục <code>vercel-relay/</code> rồi dán URL relay vào đây.</p>
     </div>
 
     <details class="card advBox">
@@ -216,6 +226,11 @@
           <input id="autoSyncToken" type="checkbox" checked>
           <span></span>
           Tự đồng bộ phiên CDS lên Worker khi đăng nhập web
+        </label>
+        <label class="switch">
+          <input id="notifyNewTasks" type="checkbox" checked>
+          <span></span>
+          Báo Telegram khi có task mới được giao
         </label>
         <label class="switch">
           <input id="quietHours" type="checkbox" checked>

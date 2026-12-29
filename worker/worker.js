@@ -8,10 +8,32 @@
 //   Recommended secrets (take priority over values synced from addon KV):
 //     CDS_USERNAME, CDS_PASSWORD, CDS_USER_ID,
 //     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
-//     TG_WEBHOOK_SECRET (optional), CDS_API_KEY (optional), CDS_TOKEN (optional)
+//     TG_WEBHOOK_SECRET (optional), CDS_API_KEY (optional), CDS_TOKEN (optional),
+//     CDS_API_BASE (optional, Vercel relay URL to bypass Cloudflare 1016 on api_cds),
+//     CDS_RELAY_KEY (optional, defaults to SYNC_KEY when using relay)
 
 const WORKER_VERSION = '0.12-test';
 const API = 'https://api_cds.hcmict.io/api/';
+const MAX_KNOWN_TASKS = 200;
+
+export function normalizeApiBase(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return API;
+  return s.endsWith('/') ? s : `${s}/`;
+}
+
+export function resolveApiBase(env, cfg = {}) {
+  return normalizeApiBase(env.CDS_API_BASE || cfg.settings?.cdsApiBase || API);
+}
+
+function relayHeaders(env, cfg = {}, apiBase) {
+  const headers = {};
+  if (apiBase !== API) {
+    const relayKey = env.CDS_RELAY_KEY || env.SYNC_KEY || '';
+    if (relayKey) headers['X-Relay-Key'] = relayKey;
+  }
+  return headers;
+}
 const SERVICE_URL = 'https://cds.hcmict.io';
 const CAS_HOST = 'id.vnpt.com.vn';
 const ALERT_THRESHOLDS = [80, 90, 95];
@@ -278,15 +300,17 @@ async function cdsApi(ctx, path, body) {
   if (!ctx.token) {
     throw new Error('Chưa có CDS_TOKEN');
   }
+  const apiBase = ctx.apiBase || API;
   const headers = {
     'Content-Type': 'application/json',
     Authorization: 'Bearer ' + ctx.token,
+    ...(ctx.relayHeaders || {}),
   };
   if (ctx.creds.apiKey) {
     headers['x-api-key'] = ctx.creds.apiKey;
   }
   const sep = path.includes('?') ? '&' : '?';
-  const url = `${API}${path}${sep}t=${Date.now()}`;
+  const url = `${apiBase}${path}${sep}t=${Date.now()}`;
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
     const r = await fetch(url, {
@@ -438,9 +462,13 @@ export async function startLogin(env, cfg = {}, options = {}) {
     }
   }
 
+  const apiBase = resolveApiBase(env, cfg);
   const rr = await fetch(
-    `${API}auth/authSSO/redirect-sso?service_url=${encodeURIComponent(SERVICE_URL)}`,
-    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
+    `${apiBase}auth/authSSO/redirect-sso?service_url=${encodeURIComponent(SERVICE_URL)}`,
+    {
+      headers: relayHeaders(env, cfg, apiBase),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
   );
   const rj = await rr.json();
   const casUrl = rj?.data;
@@ -556,12 +584,16 @@ export async function completeLogin(env, cfg = {}, otp) {
     throw new Error('CAS không trả ticket');
   }
 
-  const loginHeaders = { 'Content-Type': 'application/json' };
+  const apiBase = resolveApiBase(env, cfg);
+  const loginHeaders = {
+    'Content-Type': 'application/json',
+    ...relayHeaders(env, cfg, apiBase),
+  };
   if (creds.apiKey) {
     loginHeaders['x-api-key'] = creds.apiKey;
   }
   const lr = await fetch(
-    `${API}auth/authSSO/login-sso?ticket=${encodeURIComponent(ticket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
+    `${apiBase}auth/authSSO/login-sso?ticket=${encodeURIComponent(ticket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
     {
       method: 'POST',
       headers: loginHeaders,
@@ -619,13 +651,21 @@ function pruneAlerts(alerts, nowMs) {
 async function buildApiContext(env, cfgOverride) {
   const cfg = cfgOverride || (await readJsonKV(env, 'config', {}));
   const creds = resolveCreds(env, cfg);
+  const apiBase = resolveApiBase(env, cfg);
   const [storedToken, storedUid] = await Promise.all([
     env.STATE.get('cdsToken'),
     env.STATE.get('cdsUserId'),
   ]);
   const token = storedToken || env.CDS_TOKEN || '';
   const uid = Number(storedUid || creds.userId) || 0;
-  return { cfg, creds, token, uid };
+  return {
+    cfg,
+    creds,
+    token,
+    uid,
+    apiBase,
+    relayHeaders: relayHeaders(env, cfg, apiBase),
+  };
 }
 
 async function loadTasks(ctx, nowMs = Date.now()) {
@@ -779,6 +819,43 @@ export async function check(env, options = {}) {
   const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
   const errors = [];
 
+  // Detect newly assigned tasks without spamming on the very first run.
+  const rawKnown = await env.STATE.get('knownTasks');
+  if (rawKnown === null) {
+    const seeded = tasks.map((t) => t.id).slice(-MAX_KNOWN_TASKS);
+    await env.STATE.put('knownTasks', JSON.stringify(seeded));
+  } else {
+    let knownList = [];
+    try {
+      const parsed = JSON.parse(rawKnown);
+      if (Array.isArray(parsed)) knownList = parsed.map(Number);
+    } catch {
+      knownList = [];
+    }
+    const knownSet = new Set(knownList);
+    let knownDirty = false;
+    for (const task of tasks) {
+      if (!knownSet.has(task.id)) {
+        knownSet.add(task.id);
+        knownList.push(task.id);
+        knownDirty = true;
+        if (s.notifyNewTasks !== false && task.state !== 'done') {
+          const endLabel = task.scheduleEnd || 'chưa rõ';
+          await tg(
+            env,
+            ctx.creds,
+            `📌 Có task mới được giao:\n${task.code} – ${task.name}\nHạn: ${endLabel} · Kế hoạch: ${task.planned} giờ`
+          );
+        }
+      }
+    }
+    if (knownDirty) {
+      await env.STATE.put('knownTasks', JSON.stringify(knownList.slice(-MAX_KNOWN_TASKS)));
+    }
+  }
+
+  let hasRunning = tasks.some((t) => t.running);
+
   for (const task of tasks) {
     try {
       if (task.running && task.planned > 0) {
@@ -813,6 +890,9 @@ export async function check(env, options = {}) {
             throw new Error(`Không tạm dừng bảo vệ được task ${task.code}`);
           }
           await env.STATE.put(pLock, String(nowMs), { expirationTtl: PAUSE_LOCK_TTL_S });
+          task.state = 'pause';
+          task.running = false;
+          hasRunning = tasks.some((t) => t.running);
           await tg(
             env,
             ctx.creds,
@@ -834,12 +914,65 @@ export async function check(env, options = {}) {
         reachedEnd
       ) {
         if (await env.STATE.get(`done:${task.id}`)) continue;
-        await completeTaskFlow(env, ctx, task, tasks, nowMs);
+        const doneRes = await completeTaskFlow(env, ctx, task, tasks, nowMs);
+        task.state = 'done';
+        task.running = false;
+        hasRunning = Boolean(doneRes?.nextMsg) || tasks.some((t) => t.running);
       }
     } catch (e) {
       const msg = `${task.code}: ${e instanceof Error ? e.message : String(e)}`;
       errors.push(msg);
       logError('task check error', { taskId: task.id, error: msg });
+    }
+  }
+
+  // If no task is currently running, auto-start queued task (if autoNext) or newly assigned task (if autoStartNew).
+  if (!hasRunning) {
+    try {
+      const curSettings = ctx.cfg.settings || {};
+      const queue = Array.isArray(curSettings.queue) ? curSettings.queue.map(Number) : [];
+      let candidate = null;
+      let reason = '';
+
+      if (curSettings.autoNext && queue.length) {
+        candidate = queue
+          .map((id) => tasks.find((y) => y.id === id))
+          .find((y) => y && y.state !== 'run' && y.state !== 'done') || null;
+        if (candidate) reason = 'queue';
+      }
+
+      if (!candidate && curSettings.autoStartNew) {
+        const newTasks = tasks
+          .filter((y) => y.state === 'new')
+          .sort((a, b) => {
+            const da = a.scheduleEnd || '9999-99-99';
+            const db = b.scheduleEnd || '9999-99-99';
+            if (da !== db) return da < db ? -1 : 1;
+            return a.id - b.id;
+          });
+        candidate = newTasks[0] || null;
+        if (candidate) reason = 'new';
+      }
+
+      if (candidate) {
+        const x = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: candidate.id });
+        if (String(x) !== '1') {
+          throw new Error(`CDS không xác nhận chạy task ${candidate.code}`);
+        }
+        candidate.state = 'run';
+        candidate.running = true;
+        const endLabel = candidate.scheduleEnd || 'chưa rõ';
+        const msg =
+          reason === 'queue'
+            ? `▶ Đã tự chạy task trong hàng đợi:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
+            : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
+        await tg(env, ctx.creds, msg);
+        logInfo('idle auto-start', { taskId: candidate.id, code: candidate.code, reason });
+      }
+    } catch (e) {
+      const msg = `auto-start: ${e instanceof Error ? e.message : String(e)}`;
+      errors.push(msg);
+      logError('idle auto-start error', { error: msg });
     }
   }
 
@@ -1071,6 +1204,7 @@ export default {
           hasCredentials: Boolean(creds.username && creds.password),
           hasTelegram: Boolean(creds.telegramToken && creds.telegramChatId),
           hasWebhookSecret: Boolean(creds.webhookSecret),
+          usingRelay: resolveApiBase(env, cfg) !== API,
           loginStage: loginState?.stage || 'idle',
           autoDone: Boolean(cfg.settings?.autoDone),
           closeOnEndDate: Boolean(cfg.settings?.closeOnEndDate),
