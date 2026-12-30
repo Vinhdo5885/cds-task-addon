@@ -7,8 +7,13 @@ let openNoteIds = new Set();
 let activeFilter = 'all';
 let dirtyCloud = false;
 let lastWorkerStatus = null;
+let lastMonthlyStats = null;
 let hasCdsSession = false;
 let toastTimer = null;
+
+const BSC_OPTIMAL_CLOSE_PCT = 95;
+const BSC_MAX_CLOSE_PCT = 99;
+const BSC_THEORETICAL_MAX = 1.0475;
 
 const STATE_ORDER = { run: 0, pause: 1, new: 2, done: 3 };
 
@@ -127,6 +132,7 @@ function settings() {
     runMode: $('runMode').value === 'worker' ? 'worker' : 'local',
     scanIntervalMinutes: Number($('scanIntervalMinutes').value) || 15,
     adaptiveScan: $('adaptiveScan').checked,
+    bscOptimize: $('bscOptimize').checked,
     bscNotifyDaily: $('bscNotifyDaily').checked,
     bscNotifyTime: $('bscNotifyTime').value || '17:30',
     bscNotifyOnDone: $('bscNotifyOnDone').checked,
@@ -324,6 +330,7 @@ function renderTasks(tasks) {
           ? 'Chưa có task nào đã hoàn thành.'
           : 'Chưa có task đang làm.';
   $('taskList').innerHTML = html || `<p class="note">${emptyMsg}</p>`;
+  updateBscOptimizeUI();
 
   document.querySelectorAll('[data-q]').forEach((checkbox) => {
     checkbox.onchange = async () => {
@@ -480,6 +487,7 @@ async function syncToCloud(options = {}) {
       runMode: v.runMode,
       scanIntervalMinutes: v.scanIntervalMinutes,
       adaptiveScan: v.adaptiveScan,
+      bscOptimize: v.bscOptimize,
       bscNotifyDaily: v.bscNotifyDaily,
       bscNotifyTime: v.bscNotifyTime,
       bscNotifyOnDone: v.bscNotifyOnDone,
@@ -563,6 +571,7 @@ function renderCloudStatus(status) {
     ['Phiên bản Server', status.version || '—'],
     ['Lưu trữ Blob', status.blobConfigured ? 'Private Blob ✅' : 'Chưa gắn Blob ⚠'],
     ['Chu kỳ quét', status.scanIntervalMinutes ? `${status.scanIntervalMinutes} phút${status.adaptiveScan ? ' (tự tăng tốc ≥85%)' : ''}` : '—'],
+    ['Tối ưu BSC tự động', status.bscOptimize !== false ? `Bật (đóng ${status.effectiveTargetPct || 95}%)` : 'Tắt'],
     ['Báo cáo BSC ngày', status.bscNotifyDaily ? `Bật (${status.bscNotifyTime || '17:30'})` : 'Tắt'],
     ['Nhịp lịch Vercel', status.scheduleCadence ? `${status.scheduleCadence}/lần (trigger)` : '—'],
     ['Phiên CDS (Token)', status.hasToken ? 'Đã có ✅' : 'Chưa có ⚠'],
@@ -680,7 +689,58 @@ function defaultMonthValue() {
   return `${y}-${m}`;
 }
 
+function shiftMonthValue(ym, delta) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(ym || ''));
+  const base = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1)) : new Date(Date.now() + 7 * 3600 * 1000);
+  base.setUTCMonth(base.getUTCMonth() + delta);
+  return `${base.getUTCFullYear()}-${String(base.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function updateBscOptimizeUI() {
+  const enabled = $('bscOptimize')?.checked !== false;
+  const badge = $('bscOptBadge');
+  const hint = $('bscOptHint');
+  if (!badge || !hint) return;
+
+  if (!enabled) {
+    const manualPct = Number($('percent')?.value) || 99;
+    badge.textContent = `Thủ công (${manualPct}%)`;
+    badge.className = 'inlineBadge warn';
+    hint.hidden = true;
+    return;
+  }
+
+  const h = lastMonthlyStats?.hours || {};
+  const doneActual = Number(h.actual) || 0;
+  const standard = Number(h.standard) || 0;
+  const openPlannedSum = (lastTasks || [])
+    .filter((t) => t && t.state !== 'done' && Number(t.planned) > 0)
+    .reduce((sum, t) => sum + Number(t.planned), 0);
+  const target75 = standard * 0.75;
+
+  let pct = BSC_OPTIMAL_CLOSE_PCT;
+  let reason = 'max_efficiency';
+  if (
+    standard > 0 &&
+    openPlannedSum > 0 &&
+    doneActual + (BSC_OPTIMAL_CLOSE_PCT / 100) * openPlannedSum < target75
+  ) {
+    const needed = Math.ceil(((target75 - doneActual) / openPlannedSum) * 1000) / 10;
+    pct = Math.min(BSC_MAX_CLOSE_PCT, Math.max(BSC_OPTIMAL_CLOSE_PCT, needed));
+    reason = 'protect_75';
+  }
+
+  badge.textContent = `Đóng ${pct}%`;
+  badge.className = `inlineBadge ${reason === 'protect_75' ? 'warn' : 'ok'}`;
+  hint.textContent =
+    reason === 'protect_75'
+      ? `Tự nâng ngưỡng lên ${pct}% để giữ ≥75% quỹ chuẩn (${target75.toFixed(1)}h).`
+      : `Trần BSC ${BSC_THEORETICAL_MAX} · Đóng sớm trước hạn ăn ×1.1 · Tự chạy task ưu tiên.`;
+  hint.hidden = false;
+}
+
 function renderMonthlyStats(data) {
+  lastMonthlyStats = data;
   const h = data.hours || {};
   const b = data.bsc || {};
   const s = data.summary || {};
@@ -749,6 +809,7 @@ function renderMonthlyStats(data) {
       </div>`;
     })
     .join('');
+  updateBscOptimizeUI();
 }
 
 async function loadMonthlyStats(silent = false) {
@@ -828,6 +889,7 @@ async function load() {
   $('runMode').value = v.runMode === 'worker' ? 'worker' : 'local';
   $('scanIntervalMinutes').value = String([15, 60, 180, 300].includes(Number(v.scanIntervalMinutes)) ? Number(v.scanIntervalMinutes) : 15);
   $('adaptiveScan').checked = v.adaptiveScan !== false;
+  $('bscOptimize').checked = v.bscOptimize !== false;
   $('bscNotifyDaily').checked = v.bscNotifyDaily !== false;
   $('bscNotifyTime').value = v.bscNotifyTime || '17:30';
   $('bscNotifyOnDone').checked = v.bscNotifyOnDone !== false;
@@ -858,6 +920,7 @@ async function load() {
     $('cloudMeta').textContent = 'Đồng bộ gần nhất: ' + new Date(s.lastCloudSyncAt).toLocaleString('vi-VN');
   }
   updateModeBadge();
+  updateBscOptimizeUI();
   await getCurrentSession();
   updateHealthBar();
   if (v.workerUrl && v.workerUrl.includes('.workers.dev')) {
@@ -879,6 +942,24 @@ document.querySelectorAll('nav button').forEach((b) => {
 
 $('refreshStats').onclick = () => loadMonthlyStats(false);
 $('statsMonth').onchange = () => loadMonthlyStats(false);
+$('prevMonth').onclick = () => {
+  $('statsMonth').value = shiftMonthValue($('statsMonth').value || defaultMonthValue(), -1);
+  loadMonthlyStats(false);
+};
+$('nextMonth').onclick = () => {
+  $('statsMonth').value = shiftMonthValue($('statsMonth').value || defaultMonthValue(), 1);
+  loadMonthlyStats(false);
+};
+$('bscOptimize').onchange = async () => {
+  await saveLocalSettings(true);
+  updateBscOptimizeUI();
+  showToast(
+    $('bscOptimize').checked
+      ? 'Đã bật Tối ưu BSC tự động (nhớ đồng bộ Vercel nếu chạy 24/7).'
+      : 'Đã tắt Tối ưu BSC tự động (dùng cấu hình thủ công).',
+    'ok'
+  );
+};
 $('sendBscTelegram').onclick = () => sendBscTelegramNow();
 
 document.querySelectorAll('#taskFilters .filterBtn').forEach((btn) => {

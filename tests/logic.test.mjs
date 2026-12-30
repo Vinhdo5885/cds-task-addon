@@ -7,6 +7,10 @@ import {
   normalizeMonthMMYYYY,
   parseVN,
   stateOf,
+  taskPriorityWeight,
+  computeBscOptimization,
+  sortTasksForBsc,
+  BSC_THEORETICAL_MAX,
   endDateReached,
   extractForm,
   verifySecret,
@@ -563,6 +567,7 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
       cdsUserId: '777',
       config: JSON.stringify({
         settings: {
+          bscOptimize: false,
           autoDone: true,
           autoNext: true,
           closeOnEndDate: false,
@@ -664,6 +669,7 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
       cdsUserId: '777',
       config: JSON.stringify({
         settings: {
+          bscOptimize: false,
           autoDone: true,
           closeOnEndDate: true,
           closeTime: '17:00',
@@ -726,7 +732,7 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
       cdsToken: 'tok',
       cdsUserId: '777',
       config: JSON.stringify({
-        settings: { autoDone: true, closeOnEndDate: false, percent: 99, content: 'Done' },
+        settings: { bscOptimize: false, autoDone: true, closeOnEndDate: false, percent: 99, content: 'Done' },
         credentials: { telegramToken: 'bot', telegramChatId: '999' },
       }),
     });
@@ -864,6 +870,7 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
       cdsUserId: '777',
       config: JSON.stringify({
         settings: {
+          bscOptimize: false,
           notifyNewTasks: true,
           autoStartNew: true,
           autoNext: false,
@@ -1108,6 +1115,7 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
       cdsUserId: '777',
       config: JSON.stringify({
         settings: {
+          bscOptimize: false,
           autoDone: true,
           closeOnEndDate: false,
           percent: 99,
@@ -1210,5 +1218,208 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
     // completeTaskFlow attaches monthly BSC line
     await check(env, store, { nowMs: Date.parse('2026-12-30T10:00:00+07:00') });
     assert.ok(tgMessages.some((m) => m.includes('Đã báo hoàn thành task') && m.includes('BSC: 1.0078')));
+  });
+
+  it('computeBscOptimization and sortTasksForBsc pick optimal threshold and priority order', () => {
+    assert.equal(taskPriorityWeight({ priority: 'Bình thường' }), 1);
+    assert.equal(taskPriorityWeight({ priority: 'Quan trọng' }), 2);
+    assert.equal(taskPriorityWeight({ priority: 'Rất quan trọng' }), 3);
+    assert.equal(taskPriorityWeight({ priority_id: 2 }), 2);
+
+    // Comfortable above 75% standard hours -> 95% maximizes Efficiency cap (105%)
+    const optOk = computeBscOptimization(
+      { hours: { actual: 165.71, standard: 184 }, bsc: { score: 1.0078 } },
+      [{ state: 'run', planned: 24 }]
+    );
+    assert.equal(optOk.recommendedPct, 95);
+    assert.equal(optOk.reason, 'max_efficiency');
+    assert.equal(optOk.maxBsc, BSC_THEORETICAL_MAX);
+    assert.equal(optOk.headroom, 0.0397);
+
+    // Tight month: 184 * 0.75 = 138h; actual=100, open=40 -> 95% gives 138 (barely ok)
+    // actual=99, open=40 -> 95% gives 137 < 138 -> needs (39 / 40) * 100 = 97.5%
+    const optProtect = computeBscOptimization(
+      { hours: { actual: 99, standard: 184 }, bsc: { score: 0.9 } },
+      [{ state: 'new', planned: 40 }]
+    );
+    assert.equal(optProtect.recommendedPct, 97.5);
+    assert.equal(optProtect.reason, 'protect_75');
+
+    // Very short open hours -> capped at 99%
+    const optCap = computeBscOptimization(
+      { hours: { actual: 90, standard: 184 }, bsc: { score: 0.5 } },
+      [{ state: 'new', planned: 24 }]
+    );
+    assert.equal(optCap.recommendedPct, 99);
+
+    const nowMs = Date.parse('2026-12-30T10:00:00+07:00');
+    const sorted = sortTasksForBsc(
+      [
+        { id: 1, scheduleEnd: '', priorityWeight: 3, pct: 0, planned: 8 },
+        { id: 2, scheduleEnd: '2027-01-05', priorityWeight: 1, pct: 0, planned: 8 },
+        { id: 3, scheduleEnd: '2026-12-31', priorityWeight: 1, pct: 20, planned: 8 },
+        { id: 4, scheduleEnd: '2026-12-31', priorityWeight: 2, pct: 0, planned: 8 },
+        { id: 5, scheduleEnd: '2026-12-28', priorityWeight: 1, pct: 0, planned: 8 },
+        { id: 6, scheduleEnd: '2026-12-29', priorityWeight: 3, pct: 0, planned: 8 },
+      ],
+      nowMs
+    );
+    assert.deepEqual(
+      sorted.map((t) => t.id),
+      [6, 5, 4, 3, 2, 1]
+    );
+  });
+
+  it('check with default bscOptimize closes at 95% overriding closeOnEndDate, starts BSC-optimal task, and respects manualPause', async () => {
+    const nowMs = Date.parse('2026-12-30T10:00:00+07:00');
+    const store = createMemoryStateStore({
+      cdsToken: 'tok',
+      cdsUserId: '777',
+      config: JSON.stringify({
+        settings: {
+          autoDone: true,
+          closeOnEndDate: true, // MUST be overridden when bscOptimize is on
+          percent: 99,          // MUST be overridden to 95%
+          content: 'Done {{code}}',
+        },
+        credentials: { telegramToken: 'bot', telegramChatId: '555' },
+      }),
+      manualPause: undefined,
+    });
+    // Task 802 is earliest deadline but manually paused by user -> MUST be skipped
+    await store.put('manualPause:802', String(nowMs));
+
+    const doingCalls = [];
+    const doneCalls = [];
+    const tgMessages = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://api.telegram.org/')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return jsonResp({ ok: true });
+      }
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        return jsonResp({
+          success: true,
+          data: {
+            doing_assignee_task: [
+              {
+                task_id: 801,
+                code: '000.801',
+                task_name: 'Hit 95% early',
+                assignee_id: 777,
+                status_id: 2,
+                running_flag: 1,
+                actual_execution_time: 22.9, // 95.4% of 24h
+                planned_duration_time: 24,
+                schedule_end: '31/12/2026',
+              },
+              {
+                task_id: 802,
+                code: '000.802',
+                task_name: 'Manually paused',
+                assignee_id: 777,
+                status_id: 2,
+                running_flag: 2,
+                actual_execution_time: 0,
+                planned_duration_time: 24,
+                schedule_end: '30/12/2026',
+              },
+              {
+                task_id: 803,
+                code: '000.803',
+                task_name: 'Later low prio',
+                assignee_id: 777,
+                status_id: 0,
+                running_flag: 0,
+                actual_execution_time: 0,
+                planned_duration_time: 24,
+                schedule_end: '05/01/2027',
+                priority: 'Bình thường',
+              },
+              {
+                task_id: 804,
+                code: '000.804',
+                task_name: 'Sooner high prio',
+                assignee_id: 777,
+                status_id: 0,
+                running_flag: 0,
+                actual_execution_time: 0,
+                planned_duration_time: 24,
+                schedule_end: '02/01/2027',
+                priority: 'Quan trọng',
+              },
+            ],
+          },
+        });
+      }
+      if (u.includes('getDetailByMonth')) {
+        return jsonResp({ success: true, data: [{ ActualHourNums: 165, ScheduleHourNums: 168, StandardHourNums: 184 }] });
+      }
+      if (u.includes('getCountWorkingOverDue')) return jsonResp({ success: true, data: 0 });
+      if (u.includes('GetBscUserOfOneMonth')) return jsonResp({ success: true, data: [{ bsc: 1.01, details: [] }] });
+      if (u.includes('GetStatisticalUserMonth')) return jsonResp({ success: true, data: { tong_cong_viec: 8, cong_viec_hoan_thanh: 7 } });
+      if (u.includes('GetTaskLog')) return jsonResp({ success: true, data: [] });
+      if (u.includes('GetTaskComment')) return jsonResp({ success: true, data: [] });
+      if (u.includes('AddTaskComment')) return jsonResp({ success: true, data: '1' });
+      if (u.includes('DoneTask')) {
+        doneCalls.push(JSON.parse(init.body).task_id);
+        return jsonResp({ success: true, data: '1' });
+      }
+      if (u.includes('DoingTask')) {
+        doingCalls.push(JSON.parse(init.body).task_id);
+        return jsonResp({ success: true, data: '1' });
+      }
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    const res = await check({}, store, { nowMs });
+    assert.equal(res.bscOptimize, true);
+    assert.equal(res.targetPct, 95);
+    assert.deepEqual(doneCalls, [801]);
+    assert.deepEqual(doingCalls, [804]); // Skipped 802 (manualPause), beat 803 (later deadline)
+    assert.ok(tgMessages.some((m) => m.includes('Tự chạy task tối ưu BSC: 000.804')));
+
+    // Verify Telegram /pause sets manualPause and /start clears it
+    const env = { SYNC_KEY: 's' };
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://api.telegram.org/')) return jsonResp({ ok: true });
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        return jsonResp({
+          success: true,
+          data: {
+            doing_assignee_task: [
+              { task_id: 804, code: '000.804', assignee_id: 777, status_id: 2, running_flag: 1, planned_duration_time: 24, actual_execution_time: 1 },
+              { task_id: 802, code: '000.802', assignee_id: 777, status_id: 2, running_flag: 2, planned_duration_time: 24, actual_execution_time: 0 },
+            ],
+          },
+        });
+      }
+      if (u.includes('GetTaskLog')) return jsonResp({ success: true, data: [] });
+      if (u.includes('DoingTask')) return jsonResp({ success: true, data: '1' });
+      throw new Error('Unexpected URL: ' + u);
+    };
+    await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: { chat: { id: 555 }, text: '/pause 000.804' } }),
+      }),
+      env,
+      store
+    );
+    assert.ok(await store.get('manualPause:804'));
+    await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: { chat: { id: 555 }, text: '/start 000.802' } }),
+      }),
+      env,
+      store
+    );
+    assert.equal(await store.get('manualPause:802'), null);
   });
 });

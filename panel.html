@@ -52,26 +52,34 @@
 
         <div class="card statsCompact" id="statsCompactCard">
           <div class="statsCompactHead">
-            <div class="statsCompactInfo">
-              <small id="statsTitle">GIỜ THÁNG &amp; BSC</small>
-              <div class="statsCompactLine">
-                <strong id="statsActualH">—</strong>
-                <span id="statsStdPct" class="inlineBadge">—</span>
-                <span class="bscPill">BSC <b id="statsBscScore">—</b></span>
-              </div>
+            <div class="monthNav">
+              <button type="button" id="prevMonth" class="iconBtn smIcon" title="Tháng trước" aria-label="Tháng trước">◀</button>
+              <input id="statsMonth" type="month" aria-label="Chọn tháng thống kê">
+              <button type="button" id="nextMonth" class="iconBtn smIcon" title="Tháng sau" aria-label="Tháng sau">▶</button>
             </div>
             <div class="statsCompactBtns">
               <button type="button" id="refreshStats" class="iconBtn" title="Tải lại giờ tháng &amp; BSC" aria-label="Tải lại giờ tháng và BSC">↻</button>
               <button type="button" id="sendBscTelegram" class="iconBtn" title="Gửi báo cáo Giờ &amp; BSC lên Telegram" aria-label="Gửi báo cáo Giờ và BSC lên Telegram">✈</button>
             </div>
           </div>
+          <div class="statsCompactLine">
+            <strong id="statsActualH">—</strong>
+            <span id="statsStdPct" class="inlineBadge">—</span>
+            <span class="bscPill">BSC <b id="statsBscScore">—</b></span>
+          </div>
           <div class="miniProgress statsBar"><i id="statsStdBar"></i></div>
+          <label class="bscAutoRow" title="Mặc định bật: tự đặt ngưỡng đóng 95% (tự nâng nếu cần giữ ≥75% quỹ chuẩn), đóng sớm trước hạn ăn ×1.1 Tiến độ, và tự chạy task ưu tiên cao/sắp hạn trước">
+            <input id="bscOptimize" type="checkbox" checked>
+            <span class="bscAutoText">⚡ Tối ưu BSC tự động</span>
+            <span id="bscOptBadge" class="inlineBadge ok">Đóng 95%</span>
+          </label>
           <p id="stats75Note" class="note compactNote" hidden></p>
+          <p id="bscOptHint" class="note compactNote bscHintText" hidden></p>
           <details class="bscExpand">
-            <summary id="statsMeta">Xem chi tiết giờ giao, tiến độ &amp; 6 tiêu chí BSC</summary>
+            <summary id="statsMeta">Chi tiết giờ giao, tiến độ &amp; 6 tiêu chí BSC</summary>
             <div class="statsExpandBody">
               <div class="statsToolbarCompact">
-                <input id="statsMonth" type="month" aria-label="Chọn tháng thống kê">
+                <span id="statsTitle" class="statsSubLabel">THÁNG —</span>
                 <span id="statsBscPct" class="inlineBadge ok">—</span>
               </div>
               <div class="statsMainNums">

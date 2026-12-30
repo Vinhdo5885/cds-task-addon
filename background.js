@@ -10,6 +10,11 @@ const ADAPTIVE_BOOST_PCT = 85;
 const ALLOWED_SCAN_INTERVALS = [15, 60, 180, 300];
 const DEFAULT_BSC_NOTIFY_TIME = '17:30';
 const BSC_DAILY_END_HOUR = 22;
+const BSC_OPTIMAL_CLOSE_PCT = 95;
+const BSC_MAX_CLOSE_PCT = 99;
+const BSC_THEORETICAL_MAX = 1.0475;
+const MANUAL_PAUSE_TTL_MS = 12 * 3600 * 1000;
+const BSC_OPT_CACHE_TTL_MS = 3600 * 1000;
 const MAX_KNOWN_TASKS = 200;
 const REQUEST_TIMEOUT_MS = 15000;
 const RETRY_DELAYS_MS = [1200, 2200];
@@ -110,6 +115,85 @@ function normalizeMonthMMYYYY(raw, nowMs = Date.now()) {
   }
   const p = vnParts(nowMs);
   return `${pad2(p.month)}/${p.year}`;
+}
+
+function taskPriorityWeight(t) {
+  if (!t || typeof t !== 'object') return 1;
+  const num = Number(t.priority_id ?? t.level_priority ?? NaN);
+  if (num === 3) return 3;
+  if (num === 2) return 2;
+  const text = String(t.priority ?? t.priority_name ?? '').normalize('NFC');
+  if (/rất quan trọng|very\s*high|urgent/i.test(text)) return 3;
+  if (/quan trọng|high/i.test(text)) return 2;
+  return 1;
+}
+
+function computeBscOptimization(stats, openTasks = []) {
+  const doneActual = Number(stats?.hours?.actual) || 0;
+  const standard = Number(stats?.hours?.standard) || 0;
+  const openPlannedSum = (openTasks || [])
+    .filter((t) => t && t.state !== 'done' && Number(t.planned) > 0)
+    .reduce((sum, t) => sum + Number(t.planned), 0);
+  const target75 = standard * 0.75;
+
+  let recommendedPct = BSC_OPTIMAL_CLOSE_PCT;
+  let reason = 'max_efficiency';
+  if (
+    standard > 0 &&
+    openPlannedSum > 0 &&
+    doneActual + (BSC_OPTIMAL_CLOSE_PCT / 100) * openPlannedSum < target75
+  ) {
+    const needed = Math.ceil(((target75 - doneActual) / openPlannedSum) * 1000) / 10;
+    recommendedPct = Math.min(BSC_MAX_CLOSE_PCT, Math.max(BSC_OPTIMAL_CLOSE_PCT, needed));
+    reason = 'protect_75';
+  }
+
+  const currentBsc =
+    stats?.bsc?.score !== undefined && stats?.bsc?.score !== null ? Number(stats.bsc.score) : null;
+  const headroom =
+    currentBsc !== null
+      ? Math.max(0, Math.round((BSC_THEORETICAL_MAX - currentBsc) * 10000) / 10000)
+      : null;
+
+  return {
+    recommendedPct,
+    reason,
+    maxBsc: BSC_THEORETICAL_MAX,
+    currentBsc,
+    headroom,
+    target75: Math.round(target75 * 100) / 100,
+    openPlannedSum: Math.round(openPlannedSum * 100) / 100,
+  };
+}
+
+function sortTasksForBsc(tasks, nowMs = Date.now()) {
+  const todayYmd = vnParts(nowMs).ymd;
+  return (tasks || []).slice().sort((a, b) => {
+    const overdueA = Boolean(a.scheduleEnd && a.scheduleEnd < todayYmd);
+    const overdueB = Boolean(b.scheduleEnd && b.scheduleEnd < todayYmd);
+    if (overdueA !== overdueB) return overdueA ? -1 : 1;
+
+    const prioA = a.priorityWeight ?? taskPriorityWeight(a.raw || a);
+    const prioB = b.priorityWeight ?? taskPriorityWeight(b.raw || b);
+
+    if (overdueA && overdueB) {
+      if (prioB !== prioA) return prioB - prioA;
+      if (a.scheduleEnd !== b.scheduleEnd) return a.scheduleEnd < b.scheduleEnd ? -1 : 1;
+      if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+      return Number(a.id) - Number(b.id);
+    }
+
+    const datedA = Boolean(a.scheduleEnd);
+    const datedB = Boolean(b.scheduleEnd);
+    if (datedA !== datedB) return datedA ? -1 : 1;
+    if (datedA && datedB && a.scheduleEnd !== b.scheduleEnd) {
+      return a.scheduleEnd < b.scheduleEnd ? -1 : 1;
+    }
+    if (prioB !== prioA) return prioB - prioA;
+    if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+    if ((a.planned || 0) !== (b.planned || 0)) return (a.planned || 0) - (b.planned || 0);
+    return Number(a.id) - Number(b.id);
+  });
 }
 
 function parseVN(raw) {
@@ -362,7 +446,7 @@ async function loadMonthlyStatsLocal(monthRaw = '', nowMs = Date.now()) {
       }))
     : [];
 
-  return {
+  const baseStats = {
     month,
     hours: {
       actual: Math.round(actual * 100) / 100,
@@ -387,6 +471,10 @@ async function loadMonthlyStatsLocal(monthRaw = '', nowMs = Date.now()) {
       violations: Number(statObj?.tong_vi_pham) || 0,
       dissatisfied: Number(statObj?.tong_khong_hai_long) || 0,
     },
+  };
+  return {
+    ...baseStats,
+    optimization: computeBscOptimization(baseStats, []),
   };
 }
 
@@ -445,7 +533,7 @@ async function runScheduledCheck() {
 
   if (!isWorkerMode) {
     const scanIntervalMinutes = normalizeScanInterval(settings.scanIntervalMinutes);
-    const adaptiveScan = settings.adaptiveScan !== false;
+    const adaptiveScan = settings.bscOptimize !== false ? true : settings.adaptiveScan !== false;
     const effectiveMin =
       adaptiveScan && Number(stored.lastMaxRunningPct) >= ADAPTIVE_BOOST_PCT
         ? 1
@@ -478,6 +566,11 @@ async function toggleTask(id) {
     if (String(x) !== '1') {
       throw new Error(typeof x === 'string' ? x : 'CDS không xác nhận');
     }
+    const { manualPauseLocks: rawManual } = await chrome.storage.local.get('manualPauseLocks');
+    const manualPauseLocks = pruneLocks(rawManual, MANUAL_PAUSE_TTL_MS, Date.now());
+    if (wasRun) manualPauseLocks[Number(id)] = Date.now();
+    else delete manualPauseLocks[Number(id)];
+    await chrome.storage.local.set({ manualPauseLocks });
     await telegram(`${wasRun ? '⏸ Đã dừng task' : '▶ Đã chạy task'}\n${taskLine(t, t.used, t.planned)}`);
     return { ok: true, action: wasRun ? 'pause' : 'start', id: Number(id) };
   } catch (e) {
@@ -498,8 +591,9 @@ async function doneTaskManual(id) {
       return { ok: false, error: 'Task đã hoàn thành rồi' };
     }
 
-    const stored = await chrome.storage.local.get(['settings', 'doneLocks']);
+    const stored = await chrome.storage.local.get(['settings', 'doneLocks', 'manualPauseLocks']);
     const settings = stored.settings || {};
+    const manualPauseLocks = pruneLocks(stored.manualPauseLocks, MANUAL_PAUSE_TTL_MS, Date.now());
     const noteTemplate = settings.taskNotes?.[String(taskId)] || settings.content || '';
     const commentText = renderContent(noteTemplate, { code: t.code, task_name: t.name });
     if (!commentText) {
@@ -538,24 +632,38 @@ async function doneTaskManual(id) {
     doneLocks[taskId] = nowMs;
 
     let queue = Array.isArray(settings.queue) ? settings.queue.map(Number) : [];
-    const storagePatch = { doneLocks };
+    const storagePatch = { doneLocks, bscOptCache: null };
     if (queue.includes(taskId)) {
       queue = queue.filter((qId) => qId !== taskId);
       storagePatch.settings = { ...settings, queue };
     }
 
     let nextMsg = '';
-    if (settings.autoNext && queue.length) {
-      const next = queue
+    const bscOptimize = settings.bscOptimize !== false;
+    let next = null;
+    let nextReason = '';
+    if ((settings.autoNext || bscOptimize) && queue.length) {
+      next = queue
         .map((qId) => tasks.find((y) => Number(y.id) === qId))
-        .find((y) => y && Number(y.id) !== taskId && y.state !== 'run' && y.state !== 'done');
-      if (next) {
-        const x = await api('work/Task/DoingTask', { task_id: Number(next.id) });
-        if (String(x) !== '1') {
-          throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
-        }
-        nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`;
+        .find((y) => y && Number(y.id) !== taskId && y.state !== 'run' && y.state !== 'done' && !manualPauseLocks[Number(y.id)]) || null;
+      if (next) nextReason = 'queue';
+    }
+    if (!next && bscOptimize) {
+      next = sortTasksForBsc(
+        tasks.filter((y) => Number(y.id) !== taskId && y.state !== 'run' && y.state !== 'done' && !manualPauseLocks[Number(y.id)]),
+        nowMs
+      )[0] || null;
+      if (next) nextReason = 'bsc';
+    }
+    if (next) {
+      const x = await api('work/Task/DoingTask', { task_id: Number(next.id) });
+      if (String(x) !== '1') {
+        throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
       }
+      nextMsg =
+        nextReason === 'queue'
+          ? `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`
+          : `\n⚡ Tự chạy task tối ưu BSC: ${next.code} – ${next.name}`;
     }
 
     await chrome.storage.local.set(storagePatch);
@@ -591,7 +699,9 @@ async function checkTasks(forceReadOnly = false) {
       'notified',
       'doneLocks',
       'pausedLocks',
+      'manualPauseLocks',
       'knownTasks',
+      'bscOptCache',
     ]);
     const settings = stored.settings || {};
     const uid = Number(cdsSession?.userId || settings.cdsUserId) || 0;
@@ -619,9 +729,42 @@ async function checkTasks(forceReadOnly = false) {
     let notified = pruneLocks(stored.notified, ALERT_TTL_MS, nowMs);
     let doneLocks = pruneLocks(stored.doneLocks, DONE_LOCK_TTL_MS, nowMs);
     let pausedLocks = pruneLocks(stored.pausedLocks, PAUSE_LOCK_TTL_MS, nowMs);
+    const manualPauseLocks = pruneLocks(stored.manualPauseLocks, MANUAL_PAUSE_TTL_MS, nowMs);
     let queueChanged = false;
+    let bscCacheCleared = false;
     let queue = Array.isArray(settings.queue) ? settings.queue.map(Number) : [];
-    const targetPct = Math.min(100, Math.max(1, Number(settings.percent) || 99));
+    const bscOptimize = settings.bscOptimize !== false;
+    const effectiveCloseOnEndDate = bscOptimize ? false : Boolean(settings.closeOnEndDate);
+    const effectiveSettings = { ...settings, closeOnEndDate: effectiveCloseOnEndDate };
+
+    let nextBscCache = stored.bscOptCache || null;
+    let bscOptimization = null;
+    let targetPct = Math.min(100, Math.max(1, Number(settings.percent) || 99));
+    if (bscOptimize) {
+      const curMonth = normalizeMonthMMYYYY('', nowMs);
+      let cachedStats = null;
+      if (
+        nextBscCache &&
+        nextBscCache.month === curMonth &&
+        nowMs - Number(nextBscCache.at || 0) <= BSC_OPT_CACHE_TTL_MS &&
+        nextBscCache.stats
+      ) {
+        cachedStats = nextBscCache.stats;
+      } else {
+        try {
+          cachedStats = await loadMonthlyStatsLocal(curMonth, nowMs);
+          nextBscCache = { month: curMonth, at: nowMs, stats: cachedStats };
+        } catch {
+          cachedStats = nextBscCache?.stats || null;
+        }
+      }
+      const openTasksPreview = list
+        .filter((t) => stateOf(t) !== 'done')
+        .map((t) => ({ state: stateOf(t), planned: Number(t.planned_duration_time) || 0 }));
+      bscOptimization = computeBscOptimization(cachedStats, openTasksPreview);
+      targetPct = bscOptimization.recommendedPct;
+    }
+
     const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
     const out = [];
     const taskErrors = [];
@@ -672,6 +815,7 @@ async function checkTasks(forceReadOnly = false) {
         pct: Math.round(pct * 10) / 10,
         used,
         planned,
+        priorityWeight: taskPriorityWeight(t),
         scheduleEnd,
         eta,
       });
@@ -702,14 +846,14 @@ async function checkTasks(forceReadOnly = false) {
 
         const noteTemplate = settings.taskNotes?.[String(taskId)] || settings.content || '';
         const commentText = renderContent(noteTemplate, t);
-        const reachedEnd = endDateReached(t, settings, nowMs);
+        const reachedEnd = endDateReached(t, effectiveSettings, nowMs);
 
-        // If closeOnEndDate is enabled and task is about to hit 100% before due date,
+        // If closeOnEndDate is enabled (and not overridden by Auto-BSC) and task is about to hit 100% before due date,
         // auto-pause at ~98.5% to avoid overflowing planned hours.
         if (
           !noAuto &&
           settings.autoDone &&
-          settings.closeOnEndDate &&
+          effectiveCloseOnEndDate &&
           running &&
           planned > 0 &&
           !reachedEnd &&
@@ -732,7 +876,7 @@ async function checkTasks(forceReadOnly = false) {
         }
 
         const eligibleState =
-          running || (settings.closeOnEndDate && state === 'pause' && reachedEnd);
+          running || (effectiveCloseOnEndDate && state === 'pause' && reachedEnd);
 
         if (
           !noAuto &&
@@ -772,25 +916,42 @@ async function checkTasks(forceReadOnly = false) {
             }
 
             doneLocks[taskId] = nowMs;
+            bscCacheCleared = true;
             if (queue.includes(taskId)) {
               queue = queue.filter((id) => id !== taskId);
               queueChanged = true;
             }
 
             let nextMsg = '';
-            if (settings.autoNext) {
-              const q = queue;
-              const next = q
+            let next = null;
+            let nextReason = '';
+            if ((settings.autoNext || bscOptimize) && queue.length) {
+              next = queue
                 .map((id) => list.find((y) => Number(y.task_id) === id))
-                .find((y) => y && Number(y.task_id) !== taskId && stateOf(y) !== 'run' && stateOf(y) !== 'done');
-              if (next) {
-                const x = await api('work/Task/DoingTask', { task_id: Number(next.task_id) });
-                if (String(x) !== '1') {
-                  throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
-                }
-                stateMap.set(Number(next.task_id), 'run');
-                nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.task_name || ''}`;
+                .find((y) => y && Number(y.task_id) !== taskId && stateOf(y) !== 'run' && stateOf(y) !== 'done' && !manualPauseLocks[Number(y.task_id)]) || null;
+              if (next) nextReason = 'queue';
+            }
+            if (!next && bscOptimize) {
+              const candidates = sortTasksForBsc(
+                out.filter((y) => y.id !== taskId && (stateMap.get(y.id) || y.state) !== 'run' && (stateMap.get(y.id) || y.state) !== 'done' && !manualPauseLocks[y.id]),
+                nowMs
+              );
+              const pick = candidates[0];
+              if (pick) {
+                next = list.find((y) => Number(y.task_id) === pick.id) || null;
+                if (next) nextReason = 'bsc';
               }
+            }
+            if (next) {
+              const x = await api('work/Task/DoingTask', { task_id: Number(next.task_id) });
+              if (String(x) !== '1') {
+                throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
+              }
+              stateMap.set(Number(next.task_id), 'run');
+              nextMsg =
+                nextReason === 'queue'
+                  ? `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.task_name || ''}`
+                  : `\n⚡ Tự chạy task tối ưu BSC: ${next.code} – ${next.task_name || ''}`;
             }
 
             stateMap.set(taskId, 'done');
@@ -822,11 +983,21 @@ async function checkTasks(forceReadOnly = false) {
       try {
         let candidate = null;
         let reason = '';
-        if (settings.autoNext && queue.length) {
+        if ((settings.autoNext || bscOptimize) && queue.length) {
           candidate = queue
             .map((id) => out.find((y) => y.id === id))
-            .find((y) => y && (stateMap.get(y.id) || y.state) !== 'run' && (stateMap.get(y.id) || y.state) !== 'done') || null;
+            .find((y) => y && (stateMap.get(y.id) || y.state) !== 'run' && (stateMap.get(y.id) || y.state) !== 'done' && !manualPauseLocks[y.id]) || null;
           if (candidate) reason = 'queue';
+        }
+        if (!candidate && bscOptimize) {
+          candidate = sortTasksForBsc(
+            out.filter((y) => {
+              const stVal = stateMap.get(y.id) || y.state;
+              return (stVal === 'new' || stVal === 'pause') && !manualPauseLocks[y.id];
+            }),
+            nowMs
+          )[0] || null;
+          if (candidate) reason = 'bsc';
         }
         if (!candidate && settings.autoStartNew) {
           const newTasks = out
@@ -851,7 +1022,9 @@ async function checkTasks(forceReadOnly = false) {
           const msg =
             reason === 'queue'
               ? `▶ Đã tự chạy task trong hàng đợi:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
-              : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
+              : reason === 'bsc'
+                ? `⚡ Tự chạy task tối ưu BSC (đóng ${targetPct}%):\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
+                : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
           await telegram(msg, settings);
         }
       } catch (autoErr) {
@@ -869,6 +1042,8 @@ async function checkTasks(forceReadOnly = false) {
       notified,
       doneLocks,
       pausedLocks,
+      manualPauseLocks,
+      bscOptCache: bscCacheCleared ? null : nextBscCache,
       lastLocalCheckAt: nowMs,
       lastMaxRunningPct: Math.round(maxRunningPct * 10) / 10,
     };
@@ -884,6 +1059,8 @@ async function checkTasks(forceReadOnly = false) {
       ok: true,
       mode: noAuto ? (settings.runMode === 'worker' ? 'worker-readonly' : 'readonly') : 'local',
       tasks: out,
+      effectiveTargetPct: targetPct,
+      bscOptimization,
       ...(queueChanged ? { queue } : {}),
       ...(taskErrors.length ? { warnings: taskErrors } : {}),
     };

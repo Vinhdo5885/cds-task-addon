@@ -15,9 +15,14 @@ export const SERVICE_NAME = 'cds-task-vercel';
 export const SCHEDULE_CADENCE = '15m';
 export const ALLOWED_SCAN_INTERVALS = [15, 60, 180, 300];
 export const ADAPTIVE_BOOST_PCT = 85;
+export const BSC_OPTIMAL_CLOSE_PCT = 95;
+export const BSC_MAX_CLOSE_PCT = 99;
+export const BSC_THEORETICAL_MAX = 1.0475;
 
 const DEFAULT_BSC_NOTIFY_TIME = '17:30';
 const BSC_DAILY_END_HOUR = 22;
+const BSC_OPT_CACHE_TTL_S = 6 * 3600;
+const MANUAL_PAUSE_TTL_S = 12 * 3600;
 
 const API = 'https://api_cds.hcmict.io/api/';
 const SERVICE_URL = 'https://cds.hcmict.io';
@@ -159,6 +164,85 @@ export function stateOf(t) {
   if (t.status_id == 0) return 'new';
   if (t.status_id == 2 && t.running_flag != 2) return 'run';
   return 'pause';
+}
+
+export function taskPriorityWeight(t) {
+  if (!t || typeof t !== 'object') return 1;
+  const num = Number(t.priority_id ?? t.level_priority ?? NaN);
+  if (num === 3) return 3;
+  if (num === 2) return 2;
+  const text = String(t.priority ?? t.priority_name ?? '').normalize('NFC');
+  if (/rất quan trọng|very\s*high|urgent/i.test(text)) return 3;
+  if (/quan trọng|high/i.test(text)) return 2;
+  return 1;
+}
+
+export function computeBscOptimization(stats, openTasks = []) {
+  const doneActual = Number(stats?.hours?.actual) || 0;
+  const standard = Number(stats?.hours?.standard) || 0;
+  const openPlannedSum = (openTasks || [])
+    .filter((t) => t && t.state !== 'done' && Number(t.planned) > 0)
+    .reduce((sum, t) => sum + Number(t.planned), 0);
+  const target75 = standard * 0.75;
+
+  let recommendedPct = BSC_OPTIMAL_CLOSE_PCT;
+  let reason = 'max_efficiency';
+  if (
+    standard > 0 &&
+    openPlannedSum > 0 &&
+    doneActual + (BSC_OPTIMAL_CLOSE_PCT / 100) * openPlannedSum < target75
+  ) {
+    const needed = Math.ceil(((target75 - doneActual) / openPlannedSum) * 1000) / 10;
+    recommendedPct = Math.min(BSC_MAX_CLOSE_PCT, Math.max(BSC_OPTIMAL_CLOSE_PCT, needed));
+    reason = 'protect_75';
+  }
+
+  const currentBsc =
+    stats?.bsc?.score !== undefined && stats?.bsc?.score !== null ? Number(stats.bsc.score) : null;
+  const headroom =
+    currentBsc !== null
+      ? Math.max(0, Math.round((BSC_THEORETICAL_MAX - currentBsc) * 10000) / 10000)
+      : null;
+
+  return {
+    recommendedPct,
+    reason,
+    maxBsc: BSC_THEORETICAL_MAX,
+    currentBsc,
+    headroom,
+    target75: Math.round(target75 * 100) / 100,
+    openPlannedSum: Math.round(openPlannedSum * 100) / 100,
+  };
+}
+
+export function sortTasksForBsc(tasks, nowMs = Date.now()) {
+  const todayYmd = vnParts(nowMs).ymd;
+  return (tasks || []).slice().sort((a, b) => {
+    const overdueA = Boolean(a.scheduleEnd && a.scheduleEnd < todayYmd);
+    const overdueB = Boolean(b.scheduleEnd && b.scheduleEnd < todayYmd);
+    if (overdueA !== overdueB) return overdueA ? -1 : 1;
+
+    const prioA = a.priorityWeight ?? taskPriorityWeight(a.raw || a);
+    const prioB = b.priorityWeight ?? taskPriorityWeight(b.raw || b);
+
+    if (overdueA && overdueB) {
+      if (prioB !== prioA) return prioB - prioA;
+      if (a.scheduleEnd !== b.scheduleEnd) return a.scheduleEnd < b.scheduleEnd ? -1 : 1;
+      if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+      return Number(a.id) - Number(b.id);
+    }
+
+    const datedA = Boolean(a.scheduleEnd);
+    const datedB = Boolean(b.scheduleEnd);
+    if (datedA !== datedB) return datedA ? -1 : 1;
+    if (datedA && datedB && a.scheduleEnd !== b.scheduleEnd) {
+      return a.scheduleEnd < b.scheduleEnd ? -1 : 1;
+    }
+    if (prioB !== prioA) return prioB - prioA;
+    if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+    if ((a.planned || 0) !== (b.planned || 0)) return (a.planned || 0) - (b.planned || 0);
+    return Number(a.id) - Number(b.id);
+  });
 }
 
 export function closeTimeReached(closeTime, nowMs = Date.now()) {
@@ -678,7 +762,7 @@ async function buildApiContext(env, store, cfgOverride) {
   return { cfg, creds, token, uid };
 }
 
-async function loadTasks(ctx, nowMs = Date.now()) {
+async function loadTasks(ctx, nowMs = Date.now(), targetPctOverride = null) {
   if (!ctx.uid) {
     throw new Error('Thiếu CDS User ID — hãy đồng bộ từ addon hoặc đặt CDS_USER_ID');
   }
@@ -694,6 +778,12 @@ async function loadTasks(ctx, nowMs = Date.now()) {
     ...(d?.doing_assignee_task || []),
     ...(d?.doing_assignee_task_start || []),
   ].filter((t) => Number(t.assignee_id) === ctx.uid);
+
+  const defaultTargetPct =
+    ctx.cfg.settings?.bscOptimize !== false
+      ? BSC_OPTIMAL_CLOSE_PCT
+      : Math.min(100, Math.max(1, Number(ctx.cfg.settings?.percent) || 99));
+  const targetPct = targetPctOverride ?? defaultTargetPct;
 
   const enriched = [];
   for (const t of list) {
@@ -716,7 +806,6 @@ async function loadTasks(ctx, nowMs = Date.now()) {
     }
 
     const pct = planned ? (used / planned) * 100 : 0;
-    const targetPct = Math.min(100, Math.max(1, Number(ctx.cfg.settings?.percent) || 99));
     let eta = null;
     if (running && planned > 0 && pct < targetPct) {
       const remH = Math.max(0, (planned * targetPct) / 100 - used);
@@ -733,12 +822,50 @@ async function loadTasks(ctx, nowMs = Date.now()) {
       used,
       planned,
       pct,
+      priorityWeight: taskPriorityWeight(t),
       scheduleEnd: normalizeDateYMD(t.schedule_ed || t.schedule_end),
       eta,
     });
   }
 
   return enriched;
+}
+
+async function resolveBscTarget(store, ctx, tasks, nowMs = Date.now()) {
+  const s = ctx.cfg.settings || {};
+  const bscOptimize = s.bscOptimize !== false;
+  if (!bscOptimize) {
+    return {
+      bscOptimize: false,
+      targetPct: Math.min(100, Math.max(1, Number(s.percent) || 99)),
+      optimization: null,
+    };
+  }
+
+  const curMonth = normalizeMonthMMYYYY('', nowMs);
+  let cachedStats = null;
+  const cache = await readJsonStore(store, 'bscOptCache', null);
+  if (cache && cache.month === curMonth && nowMs - Number(cache.at || 0) <= BSC_OPT_CACHE_TTL_S * 1000 && cache.stats) {
+    cachedStats = cache.stats;
+  } else {
+    try {
+      cachedStats = await loadMonthlyStats(ctx, curMonth, nowMs);
+      await store.put(
+        'bscOptCache',
+        JSON.stringify({ month: curMonth, at: nowMs, stats: cachedStats }),
+        { expirationTtl: BSC_OPT_CACHE_TTL_S }
+      );
+    } catch {
+      cachedStats = cache?.stats || null;
+    }
+  }
+
+  const optimization = computeBscOptimization(cachedStats, tasks);
+  return {
+    bscOptimize: true,
+    targetPct: optimization.recommendedPct,
+    optimization,
+  };
 }
 
 export async function loadMonthlyStats(ctx, monthRaw = '', nowMs = Date.now()) {
@@ -807,7 +934,7 @@ export async function loadMonthlyStats(ctx, monthRaw = '', nowMs = Date.now()) {
       }))
     : [];
 
-  return {
+  const baseStats = {
     month,
     hours: {
       actual: Math.round(actual * 100) / 100,
@@ -836,6 +963,10 @@ export async function loadMonthlyStats(ctx, monthRaw = '', nowMs = Date.now()) {
       violations: Number(statObj?.tong_vi_pham) || 0,
       dissatisfied: Number(statObj?.tong_khong_hai_long) || 0,
     },
+  };
+  return {
+    ...baseStats,
+    optimization: computeBscOptimization(baseStats, []),
   };
 }
 
@@ -915,6 +1046,7 @@ async function completeTaskFlow(store, ctx, task, allTasks, nowMs = Date.now()) 
   }
 
   await store.put(`done:${task.id}`, String(nowMs), { expirationTtl: DONE_LOCK_TTL_S });
+  await store.delete('bscOptCache');
 
   let queue = Array.isArray(s.queue) ? s.queue.map(Number) : [];
   let queueChanged = false;
@@ -927,17 +1059,46 @@ async function completeTaskFlow(store, ctx, task, allTasks, nowMs = Date.now()) 
   }
 
   let nextMsg = '';
-  if (s.autoNext && queue.length) {
-    const next = queue
-      .map((id) => allTasks.find((y) => y.id === id))
-      .find((y) => y && y.id !== task.id && y.state !== 'run' && y.state !== 'done');
-    if (next) {
-      const x = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: next.id });
-      if (String(x) !== '1') {
-        throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
+  const bscOptimize = s.bscOptimize !== false;
+  let next = null;
+  let nextReason = '';
+
+  if ((s.autoNext || bscOptimize) && queue.length) {
+    for (const id of queue) {
+      const y = allTasks.find((item) => item.id === id);
+      if (y && y.id !== task.id && y.state !== 'run' && y.state !== 'done') {
+        if (!(await store.get(`manualPause:${y.id}`))) {
+          next = y;
+          nextReason = 'queue';
+          break;
+        }
       }
-      nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`;
     }
+  }
+
+  if (!next && bscOptimize) {
+    const candidates = sortTasksForBsc(
+      allTasks.filter((y) => y.id !== task.id && y.state !== 'run' && y.state !== 'done'),
+      nowMs
+    );
+    for (const y of candidates) {
+      if (!(await store.get(`manualPause:${y.id}`))) {
+        next = y;
+        nextReason = 'bsc';
+        break;
+      }
+    }
+  }
+
+  if (next) {
+    const x = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: next.id });
+    if (String(x) !== '1') {
+      throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
+    }
+    nextMsg =
+      nextReason === 'queue'
+        ? `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`
+        : `\n⚡ Tự chạy task tối ưu BSC: ${next.code} – ${next.name}`;
   }
 
   let bscLine = '';
@@ -965,11 +1126,26 @@ export async function check(env, store, options = {}) {
   const s = ctx.cfg.settings || {};
 
   const tasks = await loadTasks(ctx, nowMs);
+  const bscPlan = await resolveBscTarget(store, ctx, tasks, nowMs);
+  const targetPct = bscPlan.targetPct;
+  const effectiveCloseOnEndDate = bscPlan.bscOptimize ? false : Boolean(s.closeOnEndDate);
+  const effectiveSettings = { ...s, closeOnEndDate: effectiveCloseOnEndDate };
+
+  if (bscPlan.bscOptimize) {
+    for (const t of tasks) {
+      if (t.running && t.planned > 0 && t.pct < targetPct) {
+        const remH = Math.max(0, (t.planned * targetPct) / 100 - t.used);
+        t.eta = formatTimeVN(nowMs + remH * 36e5);
+      } else {
+        t.eta = null;
+      }
+    }
+  }
+
   const prevAlerts = await readJsonStore(store, 'alerts', {});
   const alerts = pruneAlerts(prevAlerts, nowMs);
   let alertsDirty = Object.keys(alerts).length !== Object.keys(prevAlerts).length;
 
-  const targetPct = Math.min(100, Math.max(1, Number(s.percent) || 99));
   const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
   const errors = [];
 
@@ -1025,11 +1201,11 @@ export async function check(env, store, options = {}) {
         }
       }
 
-      const reachedEnd = endDateReached(task.raw, s, nowMs);
+      const reachedEnd = endDateReached(task.raw, effectiveSettings, nowMs);
 
       if (
         s.autoDone &&
-        s.closeOnEndDate &&
+        effectiveCloseOnEndDate &&
         task.running &&
         task.planned > 0 &&
         !reachedEnd &&
@@ -1054,7 +1230,7 @@ export async function check(env, store, options = {}) {
       }
 
       const eligibleState =
-        task.running || (s.closeOnEndDate && task.state === 'pause' && reachedEnd);
+        task.running || (effectiveCloseOnEndDate && task.state === 'pause' && reachedEnd);
       const noteTemplate = s.taskNotes?.[String(task.id)] || s.content || '';
       if (
         s.autoDone &&
@@ -1077,19 +1253,38 @@ export async function check(env, store, options = {}) {
     }
   }
 
-  // If no task is currently running, auto-start queued task (if autoNext) or newly assigned task (if autoStartNew).
+  // If no task is currently running, auto-start queued task, BSC-optimal task, or newly assigned task.
   if (!hasRunning) {
     try {
       const curSettings = ctx.cfg.settings || {};
       const queue = Array.isArray(curSettings.queue) ? curSettings.queue.map(Number) : [];
+      const isManualPaused = async (id) => Boolean(await store.get(`manualPause:${id}`));
       let candidate = null;
       let reason = '';
 
-      if (curSettings.autoNext && queue.length) {
-        candidate = queue
-          .map((id) => tasks.find((y) => y.id === id))
-          .find((y) => y && y.state !== 'run' && y.state !== 'done') || null;
-        if (candidate) reason = 'queue';
+      if ((curSettings.autoNext || bscPlan.bscOptimize) && queue.length) {
+        for (const id of queue) {
+          const y = tasks.find((item) => item.id === id);
+          if (y && y.state !== 'run' && y.state !== 'done' && !(await isManualPaused(y.id))) {
+            candidate = y;
+            reason = 'queue';
+            break;
+          }
+        }
+      }
+
+      if (!candidate && bscPlan.bscOptimize) {
+        const bscCandidates = sortTasksForBsc(
+          tasks.filter((y) => y.state === 'new' || y.state === 'pause'),
+          nowMs
+        );
+        for (const y of bscCandidates) {
+          if (!(await isManualPaused(y.id))) {
+            candidate = y;
+            reason = 'bsc';
+            break;
+          }
+        }
       }
 
       if (!candidate && curSettings.autoStartNew) {
@@ -1116,7 +1311,9 @@ export async function check(env, store, options = {}) {
         const msg =
           reason === 'queue'
             ? `▶ Đã tự chạy task trong hàng đợi:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
-            : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
+            : reason === 'bsc'
+              ? `⚡ Tự chạy task tối ưu BSC (đóng ${targetPct}%):\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`
+              : `▶ Đã tự chạy task mới được giao:\n${candidate.code} – ${candidate.name}\nHạn: ${endLabel} · Kế hoạch: ${candidate.planned} giờ`;
         await tg(ctx.creds, msg);
         logInfo('idle auto-start', { taskId: candidate.id, code: candidate.code, reason });
       }
@@ -1141,14 +1338,28 @@ export async function check(env, store, options = {}) {
 
   await store.put(
     'lastCheck',
-    JSON.stringify({ at: nowMs, count: tasks.length, maxRunningPct, errors: errors.slice(0, 5) })
+    JSON.stringify({
+      at: nowMs,
+      count: tasks.length,
+      maxRunningPct,
+      targetPct,
+      bscOptimize: bscPlan.bscOptimize,
+      errors: errors.slice(0, 5),
+    })
   );
 
   if (errors.length) {
     await tgErrorWithCooldown(store, ctx.creds, `❌ CDS Vercel lỗi:\n${errors.join('\n')}`);
   }
 
-  return { count: tasks.length, maxRunningPct, errors, checkedAt: nowMs };
+  return {
+    count: tasks.length,
+    maxRunningPct,
+    targetPct,
+    bscOptimize: bscPlan.bscOptimize,
+    errors,
+    checkedAt: nowMs,
+  };
 }
 
 export async function maybeSendScheduledBscReport(env, store, options = {}) {
@@ -1197,7 +1408,7 @@ export async function runScheduledCheck(env, store, options = {}) {
     const cfg = await readJsonStore(store, 'config', {});
     const s = cfg.settings || {};
     const scanIntervalMinutes = normalizeScanInterval(s.scanIntervalMinutes);
-    const adaptiveScan = s.adaptiveScan !== false;
+    const adaptiveScan = s.bscOptimize !== false ? true : s.adaptiveScan !== false;
     const lastCheck = await readJsonStore(store, 'lastCheck', null);
     const effectiveIntervalMin =
       adaptiveScan && Number(lastCheck?.maxRunningPct) >= ADAPTIVE_BOOST_PCT
@@ -1361,6 +1572,7 @@ async function handleTelegramCommand(env, store, cfg, text) {
       }
       const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
       if (String(res) !== '1') throw new Error('CDS không xác nhận chạy task');
+      await store.delete(`manualPause:${t.id}`);
       await tg(ctx.creds, `▶ Đã chạy task\n${taskLine(t.raw, t.used, t.planned)}`);
     } catch (e) {
       await tg(ctx.creds, '❌ Lỗi /start: ' + (e instanceof Error ? e.message : String(e)));
@@ -1383,6 +1595,7 @@ async function handleTelegramCommand(env, store, cfg, text) {
       }
       const res = await cdsApi(ctx, 'work/Task/DoingTask', { task_id: t.id });
       if (String(res) !== '1') throw new Error('CDS không xác nhận tạm dừng task');
+      await store.put(`manualPause:${t.id}`, String(Date.now()), { expirationTtl: MANUAL_PAUSE_TTL_S });
       await tg(ctx.creds, `⏸ Đã dừng task\n${taskLine(t.raw, t.used, t.planned)}`);
     } catch (e) {
       await tg(ctx.creds, '❌ Lỗi /pause: ' + (e instanceof Error ? e.message : String(e)));
@@ -1499,6 +1712,12 @@ export async function handleHttpRequest(req, env, store) {
           bscNotifyDaily: cfg.settings?.bscNotifyDaily !== false,
           bscNotifyTime: cfg.settings?.bscNotifyTime || DEFAULT_BSC_NOTIFY_TIME,
           bscNotifyOnDone: cfg.settings?.bscNotifyOnDone !== false,
+          bscOptimize: cfg.settings?.bscOptimize !== false,
+          effectiveTargetPct:
+            lastCheck?.targetPct ??
+            (cfg.settings?.bscOptimize !== false
+              ? BSC_OPTIMAL_CLOSE_PCT
+              : Number(cfg.settings?.percent) || 99),
           maxRunningPct: lastCheck?.maxRunningPct ?? 0,
           loginStage: loginState?.stage || 'idle',
           autoDone: Boolean(cfg.settings?.autoDone),
