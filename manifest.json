@@ -20,15 +20,27 @@
         "https://cds.hcmict.io/*"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "js": [
+        "cas-helper.js"
+      ],
+      "matches": [
+        "https://id.vnpt.com.vn/*"
+      ],
+      "run_at": "document_idle"
     }
   ],
-  "description": "Theo dõi task CDS, cảnh báo Telegram, tự hoàn thành theo %, editor script như Tampermonkey và đồng bộ Cloudflare Worker.",
+  "description": "Theo dõi task CDS, cảnh báo Telegram, tự hoàn thành theo %, tiện ích đăng nhập CAS và chạy 24/7 trên Vercel.",
   "host_permissions": [
     "https://cds.hcmict.io/*",
     "https://api_cds.hcmict.io/*",
     "https://id.vnpt.com.vn/*",
     "https://api.telegram.org/*",
-    "https://*.workers.dev/*"
+    "https://*.vercel.app/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "icons": {
     "128": "icons/icon128.png",
@@ -37,18 +49,17 @@
     "48": "icons/icon48.png"
   },
   "manifest_version": 3,
-  "name": "CDS Task — Editor Script",
+  "name": "CDS Task",
   "permissions": [
     "storage",
     "sidePanel",
     "tabs",
     "alarms",
-    "notifications",
-    "userScripts"
+    "notifications"
   ],
   "side_panel": {
     "default_path": "panel.html"
   },
-  "version": "0.11.0",
-  "version_name": "0.11-test"
+  "version": "0.12.0",
+  "version_name": "0.12-test"
 }

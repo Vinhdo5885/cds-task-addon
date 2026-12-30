@@ -1,38 +1,325 @@
-<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CDS Task</title><link rel="stylesheet" href="panel.css"></head><body>
-<header><img class="logo" src="logo.png" alt="CDS Task VDH"><div class="brand"><small>VDH / CDS HCM</small><h1>CDS Task</h1></div><span id="status"><i></i>Chưa kiểm tra</span><button id="openSettings" class="gear" title="Cấu hình" aria-label="Mở cấu hình">⚙</button></header>
-<div id="mainView">
-<nav><button data-tab="task" class="on">Task</button><button data-tab="script">Script</button><button data-tab="cloud">Cloudflare</button></nav>
-<main>
-<section id="tab-task" class="on">
-<div class="summary"><div><small>TASK ĐANG THEO DÕI</small><strong id="taskTitle">Chưa tải task</strong><span id="taskMeta">Mở CDS rồi bấm Kiểm tra task ngay</span></div><b id="taskPct">—</b><div class="progress"><i id="taskBar"></i></div></div>
-<div class="row"><button id="checkNow" class="primary">Kiểm tra task ngay</button></div>
-<label class="switch"><input id="autoNext" type="checkbox"><span></span>Tự chạy task tiếp theo trong hàng đợi khi task hiện tại hoàn thành</label>
-<p class="note">Tick task để đưa vào hàng đợi theo thứ tự tick. Chỉ task đã tick mới được tự chạy tiếp.</p>
-<div id="taskList"></div>
-<pre id="log"></pre>
-</section>
-<section id="tab-script">
-<div class="editorHead"><div><strong>user-script.js</strong><span>CDS + CAS</span></div><button id="copyScript">Copy</button></div>
-<div class="editor"><pre id="scriptLines">1</pre><textarea id="script" spellcheck="false"></textarea></div>
-<p class="note">Cần bật <b>Cho phép user script</b> trong chi tiết addon nếu trình duyệt yêu cầu.</p>
-<div class="row"><button id="saveScript" class="primary">Lưu + bật script</button><button id="disableScript">Tắt script</button><button id="resetScript">Khôi phục gốc</button></div>
-</section>
-<section id="tab-cloud">
-<div class="summary"><div><small>CLOUDFLARE WORKER</small><strong>Chạy 24/7</strong><span id="cloudMeta">Chưa đồng bộ cấu hình</span></div><b>☁</b></div>
-<div class="row"><button id="syncCloud" class="primary">Đồng bộ lên Cloudflare</button><button id="testCloud">Kiểm tra Worker</button><button id="setWebhook">Đặt webhook Telegram</button></div>
-<p class="note">Bấm icon bánh răng để cấu hình tài khoản CDS, Telegram và Worker.</p>
-</section>
-</main></div>
-<div id="settingsView" hidden>
-<div class="settingsHead"><button id="closeSettings" aria-label="Quay lại">←</button><div><small>CẤU HÌNH</small><h2>CDS Task</h2></div></div>
-<div class="card"><h2>Tự động hoàn thành</h2>
-<label class="switch"><input id="autoDone" type="checkbox"><span></span>Tự ghi nội dung + báo hoàn thành</label>
-<label class="switch"><input id="closeOnEndDate" type="checkbox" checked><span></span>Mặc định đóng vào ngày kết thúc của task</label>
-<div class="grid"><label>Ngưỡng % đóng task<input id="percent" type="number" min="1" max="100" value="99"></label><label>Giờ đóng<input id="closeTime" type="time" value="17:00"></label></div>
-<label>Nội dung đã thực hiện<textarea id="content" placeholder="Nội dung dùng khi tự đóng task"></textarea></label></div>
-<div class="card"><h2>Tài khoản CDS</h2><label>Email đăng nhập VNPT<input id="cdsUsername" type="email" autocomplete="username" placeholder="ten@vnpt.vn"></label><label>Mật khẩu VNPT<input id="cdsPassword" type="password" autocomplete="current-password"></label><label>CDS User ID<input id="cdsUserId" inputmode="numeric"></label></div>
-<div class="card"><h2>Telegram</h2><label>Bot token<input id="tgToken" type="password" autocomplete="off"></label><label>Chat ID<input id="tgChat" inputmode="numeric"></label></div>
-<div class="card"><h2>Cloudflare Worker</h2><label>Worker URL<input id="workerUrl" placeholder="https://cds-task.xxx.workers.dev"></label><label>Sync key<input id="syncKey" type="password" autocomplete="off"></label></div>
-<div class="row sticky"><button id="saveSettings" class="primary">Lưu cấu hình</button><button id="saveSync">Lưu + đồng bộ Cloudflare</button></div>
-</div>
-<script src="panel.js"></script></body></html>
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CDS Task</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header>
+    <img class="logo" src="logo.png" alt="CDS Task">
+    <div class="brand">
+      <h1>CDS Task</h1>
+    </div>
+    <span id="status" title="Cập nhật gần nhất"><i></i>—</span>
+    <button id="openSettings" class="gear" title="Cấu hình" aria-label="Mở cấu hình">⚙</button>
+  </header>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <div id="mainView">
+    <div id="healthBar" class="healthBar">
+      <button type="button" id="pillCds" class="pill warn" title="Mở cds.hcmict.io hoặc kiểm tra lại phiên"><i></i>CDS</button>
+      <button type="button" id="pillWorker" class="pill muted" title="Chuyển tới tab Vercel"><i></i>Vercel</button>
+      <button type="button" id="pillTg" class="pill warn" title="Mở cấu hình Telegram"><i></i>Telegram</button>
+    </div>
+
+    <nav>
+      <button data-tab="task" class="on">Task</button>
+      <button data-tab="cloud">Vercel</button>
+    </nav>
+
+    <main>
+      <section id="tab-task" class="on">
+        <div class="summary" id="taskSummary">
+          <div class="summaryInfo">
+            <small id="modeBadge">LOCAL</small>
+            <strong id="taskTitle">Chưa tải task</strong>
+            <span id="taskMeta">Mở CDS rồi bấm ↻ để tải</span>
+          </div>
+          <div class="summaryRight">
+            <b id="taskPct">—</b>
+            <button type="button" id="checkNow" class="iconBtn" title="Kiểm tra task ngay" aria-label="Kiểm tra task ngay">↻</button>
+          </div>
+          <div class="progress"><i id="taskBar"></i></div>
+        </div>
+
+        <div id="dirtyBanner" class="banner" hidden>
+          <span>Có thay đổi chưa đồng bộ lên Vercel.</span>
+          <button id="quickSync" type="button">Đồng bộ ngay</button>
+        </div>
+
+        <div class="card statsCompact" id="statsCompactCard">
+          <div class="statsCompactHead">
+            <div class="monthNav">
+              <button type="button" id="prevMonth" class="iconBtn smIcon" title="Tháng trước" aria-label="Tháng trước">◀</button>
+              <input id="statsMonth" type="month" aria-label="Chọn tháng thống kê">
+              <button type="button" id="nextMonth" class="iconBtn smIcon" title="Tháng sau" aria-label="Tháng sau">▶</button>
+            </div>
+            <div class="statsCompactBtns">
+              <button type="button" id="refreshStats" class="iconBtn" title="Tải lại giờ tháng &amp; BSC" aria-label="Tải lại giờ tháng và BSC">↻</button>
+              <button type="button" id="sendBscTelegram" class="iconBtn" title="Gửi báo cáo Giờ &amp; BSC lên Telegram" aria-label="Gửi báo cáo Giờ và BSC lên Telegram">✈</button>
+            </div>
+          </div>
+          <div class="statsCompactLine">
+            <strong id="statsActualH">—</strong>
+            <span id="statsStdPct" class="inlineBadge">—</span>
+            <span class="bscPill">BSC <b id="statsBscScore">—</b></span>
+          </div>
+          <div class="miniProgress statsBar"><i id="statsStdBar"></i></div>
+          <label class="bscAutoRow" title="Mặc định bật: tự đặt ngưỡng đóng 95% (tự nâng nếu cần giữ ≥75% quỹ chuẩn), đóng sớm trước hạn ăn ×1.1 Tiến độ, và tự chạy task ưu tiên cao/sắp hạn trước">
+            <input id="bscOptimize" type="checkbox" checked>
+            <span class="bscAutoText">⚡ Tối ưu BSC tự động</span>
+            <span id="bscOptBadge" class="inlineBadge ok">Đóng 95%</span>
+          </label>
+          <p id="stats75Note" class="note compactNote" hidden></p>
+          <p id="bscOptHint" class="note compactNote bscHintText" hidden></p>
+          <details class="bscExpand">
+            <summary id="statsMeta">Chi tiết giờ giao, tiến độ &amp; 6 tiêu chí BSC</summary>
+            <div class="statsExpandBody">
+              <div class="statsToolbarCompact">
+                <span id="statsTitle" class="statsSubLabel">THÁNG —</span>
+                <span id="statsBscPct" class="inlineBadge ok">—</span>
+              </div>
+              <div class="statsMainNums">
+                <div><small>THỰC HIỆN</small><strong id="statsActualH2">—</strong></div>
+                <div><small>GIỜ GIAO</small><strong id="statsSchedH">—</strong></div>
+                <div><small>QUỸ CHUẨN</small><strong id="statsStdH">—</strong></div>
+              </div>
+              <div class="statsGrid">
+                <div class="statTile"><small>Hoàn thành</small><strong id="statsDone">—</strong></div>
+                <div class="statTile ok"><small>Sớm hạn</small><strong id="statsEarly">—</strong></div>
+                <div class="statTile"><small>Đúng hạn</small><strong id="statsOntime">—</strong></div>
+                <div class="statTile warn"><small>Trễ / Quá hạn</small><strong id="statsLate">—</strong></div>
+              </div>
+              <div id="statsBscList">
+                <p class="note">Bấm ↻ để lấy dữ liệu BSC từ CDS.</p>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div id="taskFilters" class="filters" role="tablist" aria-label="Lọc danh sách task">
+          <button type="button" class="filterBtn on" data-filter="all">Tất cả (0)</button>
+          <button type="button" class="filterBtn" data-filter="run">Đang chạy (0)</button>
+          <button type="button" class="filterBtn" data-filter="queue">Hàng đợi (0)</button>
+          <button type="button" class="filterBtn" data-filter="done">Đã xong (0)</button>
+        </div>
+
+        <div id="taskList"></div>
+      </section>
+
+      <section id="tab-cloud">
+        <div class="summary">
+          <div>
+            <small>VERCEL SERVER 24/7</small>
+            <strong id="cloudTitle">Chạy 24/7 (15 phút/lần)</strong>
+            <span id="cloudMeta">Chưa kiểm tra Vercel Server</span>
+          </div>
+          <b>▲</b>
+        </div>
+        <div id="cloudDetails" class="card cloudDetails" hidden></div>
+        <div class="cloudPrimaryRow">
+          <button id="syncCloud" class="primary">Đồng bộ lên Vercel</button>
+          <button id="runServerCheck">Quét thử ngay</button>
+        </div>
+        <div class="cloudSubRow">
+          <button id="testCloud" class="subBtn">Kiểm tra</button>
+          <button id="pushSession" class="subBtn">Đẩy phiên</button>
+          <button id="setWebhook" class="subBtn">Webhook TG</button>
+        </div>
+        <details class="advBox">
+          <summary>Hướng dẫn biến môi trường Vercel</summary>
+          <p class="note">
+            Thêm biến môi trường bắt buộc <code>SYNC_KEY</code> trên Vercel (và tùy chọn
+            <code>CDS_USERNAME</code>, <code>CDS_PASSWORD</code>, <code>CDS_USER_ID</code>,
+            <code>TELEGRAM_BOT_TOKEN</code>, <code>TELEGRAM_CHAT_ID</code> để ưu tiên hơn addon).
+            Với gói Vercel Hobby quét mỗi <strong>15 phút</strong>, khuyến nghị đặt ngưỡng tự đóng khoảng <strong>95–97%</strong>.
+          </p>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <div id="settingsView" hidden>
+    <div class="settingsHead">
+      <button id="closeSettings" aria-label="Quay lại">←</button>
+      <div><small>CẤU HÌNH</small><h2>CDS Task</h2></div>
+    </div>
+
+    <div class="card">
+      <h2>Chế độ chạy &amp; chu kỳ quét</h2>
+      <label>
+        Nơi chạy tự động (chỉ chọn 1 để tránh đóng trùng)
+        <select id="runMode">
+          <option value="local">Trình duyệt (Local — 1 phút/lần)</option>
+          <option value="worker">Vercel Server (24/7 — tối thiểu 15 phút/lần)</option>
+        </select>
+      </label>
+      <label>
+        Chu kỳ quét task
+        <select id="scanIntervalMinutes">
+          <option value="15">15 phút (khuyến nghị tối ưu BSC)</option>
+          <option value="60">1 giờ</option>
+          <option value="180">3 giờ</option>
+          <option value="300">5 giờ</option>
+        </select>
+      </label>
+      <label class="switch">
+        <input id="adaptiveScan" type="checkbox" checked>
+        <span></span>
+        Tự tăng tốc về 15 phút khi có task chạy ≥ 85% (tránh lố giờ tụt BSC)
+      </label>
+    </div>
+
+    <div class="card">
+      <h2>Tự động đóng &amp; hàng đợi</h2>
+      <label class="switch">
+        <input id="autoDone" type="checkbox">
+        <span></span>
+        Tự ghi nội dung + báo hoàn thành
+      </label>
+      <label class="switch">
+        <input id="autoNext" type="checkbox">
+        <span></span>
+        Tự chạy task tiếp theo trong hàng đợi
+      </label>
+      <label class="switch">
+        <input id="autoStartNew" type="checkbox">
+        <span></span>
+        Tự chạy task mới khi không có task nào đang chạy
+      </label>
+      <label>
+        Ngưỡng % đóng task (gợi ý 95–97% khi chạy Vercel 15 phút)
+        <input id="percent" type="number" min="1" max="100" value="99">
+      </label>
+      <label>
+        Nội dung hoàn thành mặc định
+        <textarea id="content" placeholder="Ví dụ: Đã hoàn thành {{code}} - {{task_name}}"></textarea>
+      </label>
+      <p class="note">Hỗ trợ biến <code>{{code}}</code> và <code>{{task_name}}</code>. Tick task ở màn hình chính để đưa vào hàng đợi.</p>
+    </div>
+
+    <div class="card" id="cardCds">
+      <div class="cardHead">
+        <h2>Tài khoản CDS</h2>
+        <span id="workerCredsBadge" class="inlineBadge ok" hidden>Đã cấu hình trên Vercel</span>
+      </div>
+      <p class="note">Có thể để trống nếu đã cấu hình trong biến môi trường Vercel.</p>
+      <label>Email đăng nhập VNPT<input id="cdsUsername" type="email" autocomplete="username" placeholder="ten@vnpt.vn"></label>
+      <label>
+        Mật khẩu VNPT
+        <div class="pwWrap">
+          <input id="cdsPassword" type="password" autocomplete="current-password">
+          <button type="button" class="eyeBtn" data-eye="cdsPassword" aria-label="Hiện hoặc ẩn mật khẩu">👁</button>
+        </div>
+      </label>
+      <label>CDS User ID<input id="cdsUserId" inputmode="numeric" placeholder="Tự lấy khi đăng nhập CDS"></label>
+      <label class="switch">
+        <input id="casAutoFillEmail" type="checkbox" checked>
+        <span></span>
+        Tự điền Email VNPT trên form đăng nhập CAS
+      </label>
+      <label class="switch">
+        <input id="casAutoFocusOtp" type="checkbox" checked>
+        <span></span>
+        Tự focus ô nhập OTP trên form CAS
+      </label>
+    </div>
+
+    <div class="card" id="cardTelegram">
+      <div class="cardHead">
+        <h2>Telegram &amp; Báo cáo BSC</h2>
+        <span id="workerTgBadge" class="inlineBadge ok" hidden>Đã cấu hình trên Vercel</span>
+      </div>
+      <label>
+        Bot token
+        <div class="pwWrap">
+          <input id="tgToken" type="password" autocomplete="off">
+          <button type="button" class="eyeBtn" data-eye="tgToken" aria-label="Hiện hoặc ẩn bot token">👁</button>
+        </div>
+      </label>
+      <label>Chat ID<input id="tgChat" inputmode="numeric"></label>
+      <label class="switch">
+        <input id="bscNotifyDaily" type="checkbox" checked>
+        <span></span>
+        Tự đẩy báo cáo Giờ tháng &amp; BSC cuối ngày
+      </label>
+      <label>
+        Giờ gửi báo cáo BSC hàng ngày
+        <input id="bscNotifyTime" type="time" value="17:30">
+      </label>
+      <label class="switch">
+        <input id="bscNotifyOnDone" type="checkbox" checked>
+        <span></span>
+        Đính kèm tóm tắt Giờ tháng &amp; BSC khi đóng xong task
+      </label>
+      <div class="row">
+        <button type="button" id="testTelegram">Test gửi Telegram</button>
+      </div>
+    </div>
+
+    <div class="card" id="cardWorker">
+      <h2>Vercel Server 24/7</h2>
+      <label>Vercel Server URL<input id="workerUrl" placeholder="https://cds-vercel-relay.vercel.app"></label>
+      <label>
+        Sync key
+        <div class="pwWrap">
+          <input id="syncKey" type="password" autocomplete="off">
+          <button type="button" class="eyeBtn" data-eye="syncKey" aria-label="Hiện hoặc ẩn sync key">👁</button>
+        </div>
+      </label>
+      <p class="note">Vercel gọi thẳng <code>api_cds.hcmict.io</code> không qua proxy trung gian, lưu trạng thái trên Private Blob và tự quét mỗi 15 phút (lệnh Telegram phản hồi tức thì).</p>
+    </div>
+
+    <details class="card advBox">
+      <summary>Tùy chọn nâng cao &amp; kỹ thuật</summary>
+      <div class="advBody">
+        <label class="switch">
+          <input id="closeOnEndDate" type="checkbox">
+          <span></span>
+          Chờ đến ngày kết thúc (tự tạm dừng ở 98.5% tránh lố giờ)
+        </label>
+        <label>Giờ đóng (khi bật chờ ngày kết thúc)<input id="closeTime" type="time" value="17:00"></label>
+        <label class="switch">
+          <input id="autoSyncToken" type="checkbox" checked>
+          <span></span>
+          Tự đồng bộ phiên CDS lên Vercel khi đăng nhập web
+        </label>
+        <label class="switch">
+          <input id="notifyNewTasks" type="checkbox" checked>
+          <span></span>
+          Báo Telegram khi có task mới được giao
+        </label>
+        <label class="switch">
+          <input id="quietHours" type="checkbox" checked>
+          <span></span>
+          Tránh tự xin OTP ban đêm (21:00–07:00)
+        </label>
+        <label>
+          CDS API Key (tùy chọn)
+          <div class="pwWrap">
+            <input id="cdsApiKey" type="password" autocomplete="off" placeholder="Để trống nếu không cần">
+            <button type="button" class="eyeBtn" data-eye="cdsApiKey" aria-label="Hiện hoặc ẩn API key">👁</button>
+          </div>
+        </label>
+        <div class="row">
+          <button type="button" id="clearLocks" title="Gỡ khóa nếu task từng bị kẹt khi đóng lỗi">Gỡ khóa đóng cục bộ</button>
+        </div>
+        <details class="logBox">
+          <summary>Nhật ký kỹ thuật (JSON)</summary>
+          <pre id="log"></pre>
+        </details>
+      </div>
+    </details>
+
+    <div class="row sticky">
+      <button id="saveSettings" class="primary">Lưu cấu hình</button>
+      <button id="saveSync">Lưu + đồng bộ Vercel</button>
+    </div>
+  </div>
+
+  <script src="panel.js"></script>
+</body>
+</html>
