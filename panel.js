@@ -13,7 +13,7 @@ let toastTimer = null;
 
 const BSC_OPTIMAL_CLOSE_PCT = 95;
 const BSC_MAX_CLOSE_PCT = 99;
-const BSC_THEORETICAL_MAX = 1.0475;
+const BSC_THEORETICAL_MAX = 1.0275;
 
 const STATE_ORDER = { run: 0, pause: 1, new: 2, done: 3 };
 
@@ -730,12 +730,20 @@ function updateBscOptimizeUI() {
     reason = 'protect_75';
   }
 
-  badge.textContent = `Đóng ${pct}%`;
-  badge.className = `inlineBadge ${reason === 'protect_75' ? 'warn' : 'ok'}`;
-  hint.textContent =
-    reason === 'protect_75'
-      ? `Tự nâng ngưỡng lên ${pct}% để giữ ≥75% quỹ chuẩn (${target75.toFixed(1)}h).`
-      : `Trần BSC ${BSC_THEORETICAL_MAX} · Đóng sớm trước hạn ăn ×1.1 · Tự chạy task ưu tiên.`;
+  const isWorkerMode = settings().runMode === 'worker';
+  if (reason === 'protect_75') {
+    badge.textContent = `Đóng ${pct}%`;
+    badge.className = 'inlineBadge warn';
+    hint.textContent = `Tự nâng ngưỡng lên ${pct}% để giữ ≥75% quỹ chuẩn (${target75.toFixed(1)}h).`;
+  } else if (isWorkerMode) {
+    badge.textContent = 'Đóng ~94.1%';
+    badge.className = 'inlineBadge ok';
+    hint.textContent = `Trần BSC ${BSC_THEORETICAL_MAX} · Bù nhịp 15p để ăn trọn 105% Hiệu suất · Đóng sớm ăn ×1.1 Tiến độ.`;
+  } else {
+    badge.textContent = `Đóng ${pct}%`;
+    badge.className = 'inlineBadge ok';
+    hint.textContent = `Trần BSC ${BSC_THEORETICAL_MAX} · Đóng sớm trước hạn ăn ×1.1 · Tự chạy task ưu tiên.`;
+  }
   hint.hidden = false;
 }
 

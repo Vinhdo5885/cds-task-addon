@@ -9,6 +9,7 @@ import {
   stateOf,
   taskPriorityWeight,
   computeBscOptimization,
+  taskTargetPctForBsc,
   sortTasksForBsc,
   BSC_THEORETICAL_MAX,
   endDateReached,
@@ -1030,20 +1031,34 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
     assert.ok(msg.includes('1.0078'));
     assert.ok(msg.includes('Hiệu suất'));
 
-    // Partial failure (overdue fails) still returns valid stats
+    // Partial failure (overdue fails) still returns valid stats; GetStatisticalUserMonth takes precedence over getDetailByMonth
     globalThis.fetch = async (url) => {
       const u = String(url);
       if (u.includes('getCountWorkingOverDue')) return new Response('err', { status: 500 });
-      if (u.includes('getDetailByMonth')) return jsonResp({ success: true, data: [{ ActualHourNums: 165, ScheduleHourNums: 168, StandardHourNums: 184 }] });
+      if (u.includes('getDetailByMonth')) return jsonResp({ success: true, data: [{ ActualHourNums: 184.39, ScheduleHourNums: 176, StandardHourNums: 168 }] });
       if (u.includes('GetBscUserOfOneMonth')) return jsonResp({ success: true, data: [] });
-      if (u.includes('GetStatisticalUserMonth')) return jsonResp({ success: true, data: { tong_cong_viec: 5, cong_viec_hoan_thanh: 5 } });
+      if (u.includes('GetStatisticalUserMonth')) {
+        return jsonResp({
+          success: true,
+          data: {
+            tong_thoi_gian_thuc_hien: 173.67,
+            tong_thoi_gian_giao: 168,
+            quy_thoi_gian_tieu_chuan: 160,
+            tong_cong_viec: 7,
+            cong_viec_hoan_thanh: 7,
+          },
+        });
+      }
       return jsonResp({ ok: true });
     };
-    const partial = await loadMonthlyStats({ token: 'tok', uid: 777, creds: {} }, '12/2026');
-    assert.equal(partial.hours.actual, 165);
+    const partial = await loadMonthlyStats({ token: 'tok', uid: 777, creds: {} }, '11/2026');
+    assert.equal(partial.hours.actual, 173.67);
+    assert.equal(partial.hours.schedule, 168);
+    assert.equal(partial.hours.standard, 160);
     assert.equal(partial.hours.missingFor75, 0);
     assert.equal(partial.overdueCount, 0);
     assert.equal(partial.bsc.score, null);
+    assert.equal(partial.optimization.maxBsc, 1.0275);
   });
 
   it('respects scanIntervalMinutes, boosts to 15m at >=85%, and sends daily BSC report once per day', async () => {
@@ -1234,7 +1249,26 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
     assert.equal(optOk.recommendedPct, 95);
     assert.equal(optOk.reason, 'max_efficiency');
     assert.equal(optOk.maxBsc, BSC_THEORETICAL_MAX);
-    assert.equal(optOk.headroom, 0.0397);
+    assert.equal(BSC_THEORETICAL_MAX, 1.0275);
+    assert.equal(optOk.headroom, 0.0197);
+
+    // 15m Vercel scan buffer prevents overshooting 95.23% (105% Efficiency cap)
+    assert.equal(taskTargetPctForBsc({ bscOptimize: true, targetPct: 95, optimization: optOk }, 24, 15), 94.1);
+    assert.equal(taskTargetPctForBsc({ bscOptimize: true, targetPct: 95, optimization: optOk }, 8, 15), 92);
+    assert.equal(taskTargetPctForBsc({ bscOptimize: true, targetPct: 95, optimization: optOk }, 4, 15), 91);
+    // Local 1m scan keeps 95% for 24h task
+    assert.equal(taskTargetPctForBsc({ bscOptimize: true, targetPct: 95, optimization: optOk }, 24, 1), 95);
+    // protect_75 (July 2026: actual=0, standard=184, open=144 -> 95.9%) MUST NOT be lowered by buffer
+    const optJuly = computeBscOptimization(
+      { hours: { actual: 0, standard: 184 }, bsc: { score: 0.9875 } },
+      [{ state: 'new', planned: 144 }]
+    );
+    assert.equal(optJuly.reason, 'protect_75');
+    assert.equal(optJuly.recommendedPct, 95.9);
+    assert.equal(
+      taskTargetPctForBsc({ bscOptimize: true, targetPct: optJuly.recommendedPct, optimization: optJuly }, 24, 15),
+      95.9
+    );
 
     // Tight month: 184 * 0.75 = 138h; actual=100, open=40 -> 95% gives 138 (barely ok)
     // actual=99, open=40 -> 95% gives 137 < 138 -> needs (39 / 40) * 100 = 97.5%

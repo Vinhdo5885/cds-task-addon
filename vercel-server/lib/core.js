@@ -16,8 +16,9 @@ export const SCHEDULE_CADENCE = '15m';
 export const ALLOWED_SCAN_INTERVALS = [15, 60, 180, 300];
 export const ADAPTIVE_BOOST_PCT = 85;
 export const BSC_OPTIMAL_CLOSE_PCT = 95;
+export const BSC_MIN_BUFFERED_PCT = 91;
 export const BSC_MAX_CLOSE_PCT = 99;
-export const BSC_THEORETICAL_MAX = 1.0475;
+export const BSC_THEORETICAL_MAX = 1.0275;
 
 const DEFAULT_BSC_NOTIFY_TIME = '17:30';
 const BSC_DAILY_END_HOUR = 22;
@@ -213,6 +214,17 @@ export function computeBscOptimization(stats, openTasks = []) {
     target75: Math.round(target75 * 100) / 100,
     openPlannedSum: Math.round(openPlannedSum * 100) / 100,
   };
+}
+
+export function taskTargetPctForBsc(bscPlan, plannedHours, scanMinutes = 15) {
+  const base = Number(bscPlan?.targetPct) || BSC_OPTIMAL_CLOSE_PCT;
+  if (!bscPlan?.bscOptimize) return base;
+  if (bscPlan.optimization?.reason === 'protect_75') return base;
+  const planned = Number(plannedHours) || 0;
+  if (planned <= 0) return base;
+  const stepPct = ((Number(scanMinutes) || 0) / 60 / planned) * 100;
+  const buffered = Math.floor((95.2 - stepPct) * 10) / 10;
+  return Math.min(BSC_OPTIMAL_CLOSE_PCT, Math.max(BSC_MIN_BUFFERED_PCT, buffered));
 }
 
 export function sortTasksForBsc(tasks, nowMs = Date.now()) {
@@ -901,21 +913,17 @@ export async function loadMonthlyStats(ctx, monthRaw = '', nowMs = Date.now()) {
       ? bscRes.value[0]
       : null;
 
-  const actual = Number(detailRow?.ActualHourNums ?? statObj?.tong_thoi_gian_thuc_hien ?? 0) || 0;
-  const schedule = Number(detailRow?.ScheduleHourNums ?? statObj?.tong_thoi_gian_giao ?? 0) || 0;
-  const standard = Number(detailRow?.StandardHourNums ?? statObj?.quy_thoi_gian_tieu_chuan ?? 0) || 0;
+  const actual = Number(statObj?.tong_thoi_gian_thuc_hien ?? detailRow?.ActualHourNums ?? 0) || 0;
+  const schedule = Number(statObj?.tong_thoi_gian_giao ?? detailRow?.ScheduleHourNums ?? 0) || 0;
+  const standard = Number(statObj?.quy_thoi_gian_tieu_chuan ?? detailRow?.StandardHourNums ?? 0) || 0;
   const pctSchedule =
-    detailRow?.PercentActualSchedule !== undefined
-      ? Number(detailRow.PercentActualSchedule) || 0
-      : schedule > 0
-        ? Math.round((actual / schedule) * 10000) / 100
-        : 0;
+    schedule > 0
+      ? Math.round((actual / schedule) * 10000) / 100
+      : Number(detailRow?.PercentActualSchedule) || 0;
   const pctStandard =
-    detailRow?.PercentActualStandard !== undefined
-      ? Number(detailRow.PercentActualStandard) || 0
-      : standard > 0
-        ? Math.round((actual / standard) * 10000) / 100
-        : 0;
+    standard > 0
+      ? Math.round((actual / standard) * 10000) / 100
+      : Number(detailRow?.PercentActualStandard) || 0;
   const target75 = standard * 0.75;
   const missingFor75 = standard > 0 && actual < target75 ? Math.round((target75 - actual) * 100) / 100 : 0;
 
@@ -1133,8 +1141,9 @@ export async function check(env, store, options = {}) {
 
   if (bscPlan.bscOptimize) {
     for (const t of tasks) {
-      if (t.running && t.planned > 0 && t.pct < targetPct) {
-        const remH = Math.max(0, (t.planned * targetPct) / 100 - t.used);
+      const taskTargetPct = taskTargetPctForBsc(bscPlan, t.planned, 15);
+      if (t.running && t.planned > 0 && t.pct < taskTargetPct) {
+        const remH = Math.max(0, (t.planned * taskTargetPct) / 100 - t.used);
         t.eta = formatTimeVN(nowMs + remH * 36e5);
       } else {
         t.eta = null;
@@ -1146,7 +1155,6 @@ export async function check(env, store, options = {}) {
   const alerts = pruneAlerts(prevAlerts, nowMs);
   let alertsDirty = Object.keys(alerts).length !== Object.keys(prevAlerts).length;
 
-  const safetyPausePct = Math.min(targetPct, SAFETY_PAUSE_PCT);
   const errors = [];
 
   // Detect newly assigned tasks without spamming on the very first run.
@@ -1202,6 +1210,8 @@ export async function check(env, store, options = {}) {
       }
 
       const reachedEnd = endDateReached(task.raw, effectiveSettings, nowMs);
+      const taskTargetPct = taskTargetPctForBsc(bscPlan, task.planned, 15);
+      const safetyPausePct = Math.min(taskTargetPct, SAFETY_PAUSE_PCT);
 
       if (
         s.autoDone &&
@@ -1237,7 +1247,7 @@ export async function check(env, store, options = {}) {
         noteTemplate.trim() &&
         eligibleState &&
         task.planned > 0 &&
-        task.pct >= targetPct &&
+        task.pct >= taskTargetPct &&
         reachedEnd
       ) {
         if (await store.get(`done:${task.id}`)) continue;

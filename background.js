@@ -11,8 +11,9 @@ const ALLOWED_SCAN_INTERVALS = [15, 60, 180, 300];
 const DEFAULT_BSC_NOTIFY_TIME = '17:30';
 const BSC_DAILY_END_HOUR = 22;
 const BSC_OPTIMAL_CLOSE_PCT = 95;
+const BSC_MIN_BUFFERED_PCT = 91;
 const BSC_MAX_CLOSE_PCT = 99;
-const BSC_THEORETICAL_MAX = 1.0475;
+const BSC_THEORETICAL_MAX = 1.0275;
 const MANUAL_PAUSE_TTL_MS = 12 * 3600 * 1000;
 const BSC_OPT_CACHE_TTL_MS = 3600 * 1000;
 const MAX_KNOWN_TASKS = 200;
@@ -164,6 +165,17 @@ function computeBscOptimization(stats, openTasks = []) {
     target75: Math.round(target75 * 100) / 100,
     openPlannedSum: Math.round(openPlannedSum * 100) / 100,
   };
+}
+
+function taskTargetPctForBsc(bscOptimize, optimization, baseTargetPct, plannedHours, scanMinutes = 1) {
+  const base = Number(baseTargetPct) || BSC_OPTIMAL_CLOSE_PCT;
+  if (!bscOptimize) return base;
+  if (optimization?.reason === 'protect_75') return base;
+  const planned = Number(plannedHours) || 0;
+  if (planned <= 0) return base;
+  const stepPct = ((Number(scanMinutes) || 0) / 60 / planned) * 100;
+  const buffered = Math.floor((95.2 - stepPct) * 10) / 10;
+  return Math.min(BSC_OPTIMAL_CLOSE_PCT, Math.max(BSC_MIN_BUFFERED_PCT, buffered));
 }
 
 function sortTasksForBsc(tasks, nowMs = Date.now()) {
@@ -415,21 +427,17 @@ async function loadMonthlyStatsLocal(monthRaw = '', nowMs = Date.now()) {
       ? bscRes.value[0]
       : null;
 
-  const actual = Number(detailRow?.ActualHourNums ?? statObj?.tong_thoi_gian_thuc_hien ?? 0) || 0;
-  const schedule = Number(detailRow?.ScheduleHourNums ?? statObj?.tong_thoi_gian_giao ?? 0) || 0;
-  const standard = Number(detailRow?.StandardHourNums ?? statObj?.quy_thoi_gian_tieu_chuan ?? 0) || 0;
+  const actual = Number(statObj?.tong_thoi_gian_thuc_hien ?? detailRow?.ActualHourNums ?? 0) || 0;
+  const schedule = Number(statObj?.tong_thoi_gian_giao ?? detailRow?.ScheduleHourNums ?? 0) || 0;
+  const standard = Number(statObj?.quy_thoi_gian_tieu_chuan ?? detailRow?.StandardHourNums ?? 0) || 0;
   const pctSchedule =
-    detailRow?.PercentActualSchedule !== undefined
-      ? Number(detailRow.PercentActualSchedule) || 0
-      : schedule > 0
-        ? Math.round((actual / schedule) * 10000) / 100
-        : 0;
+    schedule > 0
+      ? Math.round((actual / schedule) * 10000) / 100
+      : Number(detailRow?.PercentActualSchedule) || 0;
   const pctStandard =
-    detailRow?.PercentActualStandard !== undefined
-      ? Number(detailRow.PercentActualStandard) || 0
-      : standard > 0
-        ? Math.round((actual / standard) * 10000) / 100
-        : 0;
+    standard > 0
+      ? Math.round((actual / standard) * 10000) / 100
+      : Number(detailRow?.PercentActualStandard) || 0;
   const target75 = standard * 0.75;
   const missingFor75 = standard > 0 && actual < target75 ? Math.round((target75 - actual) * 100) / 100 : 0;
 
@@ -799,10 +807,12 @@ async function checkTasks(forceReadOnly = false) {
       }
 
       const pct = planned ? (used / planned) * 100 : 0;
+      const taskTargetPct = taskTargetPctForBsc(bscOptimize, bscOptimization, targetPct, planned, 1);
+      const taskSafetyPausePct = Math.min(taskTargetPct, SAFETY_PAUSE_PCT);
       const scheduleEnd = normalizeDateYMD(t.schedule_ed || t.schedule_end);
       let eta = null;
-      if (running && planned > 0 && pct < targetPct) {
-        const remainingHours = Math.max(0, (planned * targetPct) / 100 - used);
+      if (running && planned > 0 && pct < taskTargetPct) {
+        const remainingHours = Math.max(0, (planned * taskTargetPct) / 100 - used);
         eta = formatTimeVN(nowMs + remainingHours * 36e5);
       }
 
@@ -857,7 +867,7 @@ async function checkTasks(forceReadOnly = false) {
           running &&
           planned > 0 &&
           !reachedEnd &&
-          pct >= safetyPausePct &&
+          pct >= taskSafetyPausePct &&
           !pausedLocks[taskId]
         ) {
           pausedLocks[taskId] = nowMs;
@@ -884,7 +894,7 @@ async function checkTasks(forceReadOnly = false) {
           commentText &&
           eligibleState &&
           planned > 0 &&
-          pct >= targetPct &&
+          pct >= taskTargetPct &&
           reachedEnd &&
           !doneLocks[taskId] &&
           !inFlightDone.has(taskId)
