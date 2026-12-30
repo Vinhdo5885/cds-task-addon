@@ -1153,6 +1153,16 @@ $('pushSession').onclick = async () => {
   }
 };
 
+const TELEGRAM_COMMANDS = [
+  { command: 'status', description: 'Xem task đang chạy, % và ETA' },
+  { command: 'bsc', description: 'Xem giờ làm & điểm BSC tháng (vd: /bsc 11/2026)' },
+  { command: 'start', description: 'Chạy task (vd: /start 000.137160)' },
+  { command: 'pause', description: 'Tạm dừng task (vd: /pause 000.137160)' },
+  { command: 'done', description: 'Đóng task & ghi nội dung (vd: /done 000.137160)' },
+  { command: 'login', description: 'Xin OTP đăng nhập lại CDS' },
+  { command: 'help', description: 'Xem hướng dẫn lệnh' },
+];
+
 $('setWebhook').onclick = async () => {
   const v = await saveLocalSettings(false);
   if (!v.tgToken) {
@@ -1179,7 +1189,23 @@ $('setWebhook').onclick = async () => {
     });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.ok) {
-      log('Đã đặt webhook Telegram (kèm secret_token) về Vercel thành công.', 'ok');
+      let menuMsg = '';
+      try {
+        const cr = await fetch(`https://api.telegram.org/bot${v.tgToken}/setMyCommands`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ commands: TELEGRAM_COMMANDS }),
+        });
+        const cj = await cr.json().catch(() => ({}));
+        if (cr.ok && cj.ok) {
+          menuMsg = ' và đăng ký menu lệnh / thành công.';
+        } else {
+          menuMsg = ` (nhưng đăng ký menu lệnh / lỗi: ${cj.description || 'HTTP ' + cr.status}).`;
+        }
+      } catch (ce) {
+        menuMsg = ` (nhưng đăng ký menu lệnh / lỗi: ${ce.message}).`;
+      }
+      log(`Đã đặt webhook Telegram (kèm secret_token)${menuMsg}`, 'ok');
     } else {
       log('Đặt webhook Telegram lỗi: ' + (j.description || 'HTTP ' + r.status), 'err');
     }
