@@ -47,28 +47,44 @@ function openSettingsView(scrollTargetId = null) {
   }
 }
 
-function setPill(el, cls, label) {
+function setPill(el, cls, label, title) {
   if (!el) return;
   el.className = `pill ${cls}`;
   el.innerHTML = `<i></i>${esc(label)}`;
+  if (title !== undefined) el.title = title;
 }
 
 function updateHealthBar() {
   const s = settings();
-  setPill($('pillCds'), hasCdsSession ? 'ok' : 'warn', hasCdsSession ? 'CDS: Sẵn sàng' : 'CDS: Chưa đăng nhập');
+  setPill(
+    $('pillCds'),
+    hasCdsSession ? 'ok' : 'warn',
+    hasCdsSession ? 'CDS' : 'CDS (!)',
+    hasCdsSession ? 'CDS: Sẵn sàng — bấm để tải lại task' : 'CDS: Chưa đăng nhập — bấm để mở CDS'
+  );
 
   if (!s.workerUrl || !s.syncKey) {
-    setPill($('pillWorker'), 'muted', 'Vercel: Chưa nối');
+    setPill($('pillWorker'), 'muted', 'Vercel', 'Vercel: Chưa kết nối — bấm để cấu hình');
   } else if (s.workerUrl.includes('.workers.dev')) {
-    setPill($('pillWorker'), 'warn', 'Vercel: URL cũ (CF)');
+    setPill($('pillWorker'), 'warn', 'URL cũ', 'Phát hiện URL Cloudflare Worker cũ');
   } else if (dirtyCloud) {
-    setPill($('pillWorker'), 'warn', 'Vercel: Chưa đồng bộ');
+    setPill($('pillWorker'), 'warn', 'Chưa đồng bộ', 'Có thay đổi chưa đồng bộ lên Vercel');
   } else {
-    setPill($('pillWorker'), 'ok', lastWorkerStatus ? 'Vercel: Online' : 'Vercel: Đã đồng bộ');
+    setPill(
+      $('pillWorker'),
+      'ok',
+      'Vercel',
+      lastWorkerStatus ? 'Vercel Server: Online' : 'Vercel: Đã đồng bộ'
+    );
   }
 
   const tgReady = Boolean((s.tgToken && s.tgChat) || lastWorkerStatus?.hasTelegram);
-  setPill($('pillTg'), tgReady ? 'ok' : 'warn', tgReady ? 'TG: Sẵn sàng' : 'TG: Chưa cấu hình');
+  setPill(
+    $('pillTg'),
+    tgReady ? 'ok' : 'warn',
+    tgReady ? 'Telegram' : 'TG (!)',
+    tgReady ? 'Telegram: Sẵn sàng' : 'Telegram: Chưa cấu hình'
+  );
 
   const credsBadge = $('workerCredsBadge');
   if (credsBadge) credsBadge.hidden = !lastWorkerStatus?.hasCredentials;
@@ -89,10 +105,7 @@ function updateModeBadge() {
   const s = settings();
   const badge = $('modeBadge');
   if (!badge) return;
-  badge.textContent =
-    s.runMode === 'worker' && s.workerUrl
-      ? 'CHẾ ĐỘ VERCEL 24/7 (LOCAL CHỈ ĐỌC)'
-      : 'CHẾ ĐỘ LOCAL TRÌNH DUYỆT';
+  badge.textContent = s.runMode === 'worker' && s.workerUrl ? 'VERCEL 24/7' : 'LOCAL';
 }
 
 function barToneClass(task) {
@@ -250,31 +263,34 @@ function renderTasks(tasks) {
       const i = isDone ? -1 : q.indexOf(t.id);
       const badge = stateBadge(t.state);
       const endPart = t.scheduleEnd ? ` · Hạn ${esc(t.scheduleEnd)}` : '';
-      const etaPart = !isDone && t.eta ? `<br><span class="eta">Dự kiến chạm ngưỡng: ${esc(t.eta)}</span>` : '';
+      const etaPart = !isDone && t.eta ? `<div class="taskMetaLine eta">ETA: ${esc(t.eta)}</div>` : '';
       const hasNote = Boolean((taskNotesState[String(t.id)] || '').trim());
       const noteOpen = openNoteIds.has(t.id);
       const noteValue = esc(taskNotesState[String(t.id)] || '');
       const tone = barToneClass(t);
-      const moveButtons =
+      const moveRow =
         i >= 0
-          ? `<button class="iconBtn" data-up="${t.id}" title="Đẩy lên trong hàng đợi" aria-label="Đẩy lên" ${i === 0 ? 'disabled' : ''}>↑</button>
-             <button class="iconBtn" data-down="${t.id}" title="Đẩy xuống trong hàng đợi" aria-label="Đẩy xuống" ${i === q.length - 1 ? 'disabled' : ''}>↓</button>`
+          ? `<div class="miniRow">
+               <button class="iconBtn" data-up="${t.id}" title="Đẩy lên trong hàng đợi" aria-label="Đẩy lên" ${i === 0 ? 'disabled' : ''}>↑</button>
+               <button class="iconBtn" data-down="${t.id}" title="Đẩy xuống trong hàng đợi" aria-label="Đẩy xuống" ${i === q.length - 1 ? 'disabled' : ''}>↓</button>
+             </div>`
           : '';
       const actionBtns = isDone
         ? `<button class="iconBtn iconDone" disabled title="Đã hoàn thành" aria-label="Đã hoàn thành">✓</button>`
         : `<button class="iconBtn ${t.state === 'run' ? 'iconPause' : 'iconStart'}" data-toggle="${t.id}" title="${t.state === 'run' ? 'Tạm dừng task' : 'Chạy task'}" aria-label="${t.state === 'run' ? 'Tạm dừng task' : 'Chạy task'}">${t.state === 'run' ? '⏸' : '▶'}</button>
-           <button class="iconBtn iconClose" data-done="${t.id}" data-code="${esc(t.code)}" data-pct="${t.pct}" title="Ghi nội dung &amp; báo hoàn thành task" aria-label="Đóng task">✓</button>`;
+           <button class="iconBtn iconClose" data-done="${t.id}" data-code="${esc(t.code)}" data-pct="${t.pct}" title="Ghi nội dung &amp; báo hoàn thành task" aria-label="Đóng task">✓</button>
+           <button class="iconBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng" aria-label="Ghi chú riêng">${hasNote ? '✎*' : '✎'}</button>`;
 
       return `<div class="taskCard state-${t.state}">
         <div class="taskRow">
           <input type="checkbox" data-q="${t.id}" ${i >= 0 ? 'checked' : ''} ${isDone ? 'disabled' : ''} aria-label="Đưa vào hàng đợi">
-          <div>
+          <div style="min-width:0">
             <div class="taskTitleRow">
               <strong>${esc(t.code)} ${i >= 0 ? `<span class="q">#${i + 1}</span>` : ''}</strong>
               <span class="statusTag ${badge.cls}">${badge.label}</span>
             </div>
-            <span>${esc(t.name || '')}</span><br>
-            <span>${t.pct}% · ${t.used.toFixed(2)}/${t.planned} giờ${endPart}</span>
+            <div class="taskName" title="${esc(t.name || '')}">${esc(t.name || '')}</div>
+            <div class="taskMetaLine">${t.pct}% · ${t.used.toFixed(2)}/${t.planned}h${endPart}</div>
             ${etaPart}
             <div class="miniProgress"><i class="${tone}" style="width:${Math.min(100, Math.max(0, t.pct))}%"></i></div>
           </div>
@@ -282,10 +298,7 @@ function renderTasks(tasks) {
             <div class="miniRow">
               ${actionBtns}
             </div>
-            <div class="miniRow">
-              ${moveButtons}
-              ${!isDone ? `<button class="iconBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng" aria-label="Ghi chú riêng">${hasNote ? '✎*' : '✎'}</button>` : ''}
-            </div>
+            ${moveRow}
           </div>
         </div>
         ${
@@ -852,6 +865,9 @@ async function load() {
   } else if (v.workerUrl && v.syncKey) {
     testWorker(true).catch(() => {});
   }
+  if (hasCdsSession) {
+    checkTasksNow(true).catch(() => {});
+  }
   if (hasCdsSession || (v.workerUrl && v.syncKey && !v.workerUrl.includes('.workers.dev'))) {
     loadMonthlyStats(true).catch(() => {});
   }
@@ -978,23 +994,25 @@ $('autoStartNew').onchange = async () => {
   );
 };
 
-$('checkNow').onclick = async () => {
+async function checkTasksNow(silent = false) {
   const btn = $('checkNow');
-  btn.disabled = true;
+  if (!silent && btn) btn.disabled = true;
   try {
-    const v = await saveLocalSettings(false);
-    const readOnly = v.runMode === 'worker' && Boolean(v.workerUrl);
+    const v = silent ? settings() : await saveLocalSettings(false);
+    const readOnly = silent ? true : v.runMode === 'worker' && Boolean(v.workerUrl);
     const res = await chrome.runtime.sendMessage({ type: 'CHECK_NOW', readOnly });
     log(res);
-    if (res?.ok && !res?.warnings?.length) {
+    if (!silent && res?.ok && !res?.warnings?.length) {
       showToast(`Đã kiểm tra ${res.tasks?.length || 0} task.`, 'ok');
     }
   } catch (e) {
-    showToast('Lỗi kiểm tra task: ' + e.message, 'err');
+    if (!silent) showToast('Lỗi kiểm tra task: ' + e.message, 'err');
   } finally {
-    btn.disabled = false;
+    if (!silent && btn) btn.disabled = false;
   }
-};
+}
+
+$('checkNow').onclick = () => checkTasksNow(false);
 
 $('clearLocks').onclick = async () => {
   try {

@@ -8,12 +8,11 @@
 </head>
 <body>
   <header>
-    <img class="logo" src="logo.png" alt="CDS Task VDH">
+    <img class="logo" src="logo.png" alt="CDS Task">
     <div class="brand">
-      <small>VDH / CDS HCM · 0.12-test</small>
       <h1>CDS Task</h1>
     </div>
-    <span id="status"><i></i>Chưa kiểm tra</span>
+    <span id="status" title="Cập nhật gần nhất"><i></i>—</span>
     <button id="openSettings" class="gear" title="Cấu hình" aria-label="Mở cấu hình">⚙</button>
   </header>
 
@@ -21,9 +20,9 @@
 
   <div id="mainView">
     <div id="healthBar" class="healthBar">
-      <button type="button" id="pillCds" class="pill warn" title="Mở cds.hcmict.io hoặc kiểm tra lại phiên"><i></i>CDS: Chưa đăng nhập</button>
-      <button type="button" id="pillWorker" class="pill muted" title="Chuyển tới tab Vercel"><i></i>Vercel: Chưa nối</button>
-      <button type="button" id="pillTg" class="pill warn" title="Mở cấu hình Telegram"><i></i>TG: Chưa cấu hình</button>
+      <button type="button" id="pillCds" class="pill warn" title="Mở cds.hcmict.io hoặc kiểm tra lại phiên"><i></i>CDS</button>
+      <button type="button" id="pillWorker" class="pill muted" title="Chuyển tới tab Vercel"><i></i>Vercel</button>
+      <button type="button" id="pillTg" class="pill warn" title="Mở cấu hình Telegram"><i></i>Telegram</button>
     </div>
 
     <nav>
@@ -34,12 +33,15 @@
     <main>
       <section id="tab-task" class="on">
         <div class="summary" id="taskSummary">
-          <div>
-            <small id="modeBadge">CHẾ ĐỘ LOCAL</small>
+          <div class="summaryInfo">
+            <small id="modeBadge">LOCAL</small>
             <strong id="taskTitle">Chưa tải task</strong>
-            <span id="taskMeta">Mở CDS rồi bấm Kiểm tra task ngay</span>
+            <span id="taskMeta">Mở CDS rồi bấm ↻ để tải</span>
           </div>
-          <b id="taskPct">—</b>
+          <div class="summaryRight">
+            <b id="taskPct">—</b>
+            <button type="button" id="checkNow" class="iconBtn" title="Kiểm tra task ngay" aria-label="Kiểm tra task ngay">↻</button>
+          </div>
           <div class="progress"><i id="taskBar"></i></div>
         </div>
 
@@ -90,23 +92,6 @@
           </details>
         </div>
 
-        <div class="row">
-          <button id="checkNow" class="primary">Kiểm tra task ngay</button>
-          <button id="clearLocks" title="Gỡ khóa nếu task từng bị kẹt khi đóng lỗi">Gỡ khóa đóng</button>
-        </div>
-
-        <label class="switch">
-          <input id="autoNext" type="checkbox">
-          <span></span>
-          Tự chạy task tiếp theo trong hàng đợi khi task hiện tại hoàn thành
-        </label>
-        <label class="switch">
-          <input id="autoStartNew" type="checkbox">
-          <span></span>
-          Tự chạy task mới được giao khi không có task nào đang chạy
-        </label>
-        <p class="note">Tick task để đưa vào hàng đợi theo thứ tự tick. Dùng nút ↑ ↓ để đổi thứ tự và nút ✎ để nhập ghi chú hoàn thành riêng.</p>
-
         <div id="taskFilters" class="filters" role="tablist" aria-label="Lọc danh sách task">
           <button type="button" class="filterBtn on" data-filter="all">Tất cả (0)</button>
           <button type="button" class="filterBtn" data-filter="run">Đang chạy (0)</button>
@@ -115,11 +100,6 @@
         </div>
 
         <div id="taskList"></div>
-
-        <details class="logBox">
-          <summary>Nhật ký kỹ thuật (JSON)</summary>
-          <pre id="log"></pre>
-        </details>
       </section>
 
       <section id="tab-cloud">
@@ -132,19 +112,24 @@
           <b>▲</b>
         </div>
         <div id="cloudDetails" class="card cloudDetails" hidden></div>
-        <div class="row">
+        <div class="cloudPrimaryRow">
           <button id="syncCloud" class="primary">Đồng bộ lên Vercel</button>
-          <button id="testCloud">Kiểm tra Server</button>
-          <button id="runServerCheck">Quét thử trên Vercel</button>
-          <button id="pushSession">Đẩy phiên CDS</button>
-          <button id="setWebhook">Đặt webhook Telegram</button>
+          <button id="runServerCheck">Quét thử ngay</button>
         </div>
-        <p class="note">
-          Thêm biến môi trường bắt buộc <code>SYNC_KEY</code> trên Vercel (và tùy chọn
-          <code>CDS_USERNAME</code>, <code>CDS_PASSWORD</code>, <code>CDS_USER_ID</code>,
-          <code>TELEGRAM_BOT_TOKEN</code>, <code>TELEGRAM_CHAT_ID</code> để ưu tiên hơn addon).
-          Với gói Vercel Hobby quét mỗi <strong>15 phút</strong>, khuyến nghị đặt ngưỡng tự đóng khoảng <strong>95–97%</strong>.
-        </p>
+        <div class="cloudSubRow">
+          <button id="testCloud" class="subBtn">Kiểm tra</button>
+          <button id="pushSession" class="subBtn">Đẩy phiên</button>
+          <button id="setWebhook" class="subBtn">Webhook TG</button>
+        </div>
+        <details class="advBox">
+          <summary>Hướng dẫn biến môi trường Vercel</summary>
+          <p class="note">
+            Thêm biến môi trường bắt buộc <code>SYNC_KEY</code> trên Vercel (và tùy chọn
+            <code>CDS_USERNAME</code>, <code>CDS_PASSWORD</code>, <code>CDS_USER_ID</code>,
+            <code>TELEGRAM_BOT_TOKEN</code>, <code>TELEGRAM_CHAT_ID</code> để ưu tiên hơn addon).
+            Với gói Vercel Hobby quét mỗi <strong>15 phút</strong>, khuyến nghị đặt ngưỡng tự đóng khoảng <strong>95–97%</strong>.
+          </p>
+        </details>
       </section>
     </main>
   </div>
@@ -181,21 +166,31 @@
     </div>
 
     <div class="card">
-      <h2>Tự động hoàn thành</h2>
+      <h2>Tự động đóng &amp; hàng đợi</h2>
       <label class="switch">
         <input id="autoDone" type="checkbox">
         <span></span>
         Tự ghi nội dung + báo hoàn thành
+      </label>
+      <label class="switch">
+        <input id="autoNext" type="checkbox">
+        <span></span>
+        Tự chạy task tiếp theo trong hàng đợi
+      </label>
+      <label class="switch">
+        <input id="autoStartNew" type="checkbox">
+        <span></span>
+        Tự chạy task mới khi không có task nào đang chạy
       </label>
       <label>
         Ngưỡng % đóng task (gợi ý 95–97% khi chạy Vercel 15 phút)
         <input id="percent" type="number" min="1" max="100" value="99">
       </label>
       <label>
-        Nội dung đã thực hiện mặc định
+        Nội dung hoàn thành mặc định
         <textarea id="content" placeholder="Ví dụ: Đã hoàn thành {{code}} - {{task_name}}"></textarea>
       </label>
-      <p class="note">Mặc định đóng ngay khi chạm ngưỡng %. Hỗ trợ biến <code>{{code}}</code> và <code>{{task_name}}</code>.</p>
+      <p class="note">Hỗ trợ biến <code>{{code}}</code> và <code>{{task_name}}</code>. Tick task ở màn hình chính để đưa vào hàng đợi.</p>
     </div>
 
     <div class="card" id="cardCds">
@@ -227,7 +222,7 @@
 
     <div class="card" id="cardTelegram">
       <div class="cardHead">
-        <h2>Telegram</h2>
+        <h2>Telegram &amp; Báo cáo BSC</h2>
         <span id="workerTgBadge" class="inlineBadge ok" hidden>Đã cấu hình trên Vercel</span>
       </div>
       <label>
@@ -271,12 +266,12 @@
     </div>
 
     <details class="card advBox">
-      <summary>Tùy chọn nâng cao (chờ hạn, giờ yên tĩnh, API key)</summary>
+      <summary>Tùy chọn nâng cao &amp; kỹ thuật</summary>
       <div class="advBody">
         <label class="switch">
           <input id="closeOnEndDate" type="checkbox">
           <span></span>
-          Chờ đến ngày kết thúc (tự tạm dừng bảo vệ ở 98.5% để tránh lố giờ)
+          Chờ đến ngày kết thúc (tự tạm dừng ở 98.5% tránh lố giờ)
         </label>
         <label>Giờ đóng (khi bật chờ ngày kết thúc)<input id="closeTime" type="time" value="17:00"></label>
         <label class="switch">
@@ -301,6 +296,13 @@
             <button type="button" class="eyeBtn" data-eye="cdsApiKey" aria-label="Hiện hoặc ẩn API key">👁</button>
           </div>
         </label>
+        <div class="row">
+          <button type="button" id="clearLocks" title="Gỡ khóa nếu task từng bị kẹt khi đóng lỗi">Gỡ khóa đóng cục bộ</button>
+        </div>
+        <details class="logBox">
+          <summary>Nhật ký kỹ thuật (JSON)</summary>
+          <pre id="log"></pre>
+        </details>
       </div>
     </details>
 
