@@ -48,6 +48,48 @@
           <button id="quickSync" type="button">Đồng bộ ngay</button>
         </div>
 
+        <div class="card statsCompact" id="statsCompactCard">
+          <div class="statsCompactHead">
+            <div class="statsCompactInfo">
+              <small id="statsTitle">GIỜ THÁNG &amp; BSC</small>
+              <div class="statsCompactLine">
+                <strong id="statsActualH">—</strong>
+                <span id="statsStdPct" class="inlineBadge">—</span>
+                <span class="bscPill">BSC <b id="statsBscScore">—</b></span>
+              </div>
+            </div>
+            <div class="statsCompactBtns">
+              <button type="button" id="refreshStats" class="iconBtn" title="Tải lại giờ tháng &amp; BSC" aria-label="Tải lại giờ tháng và BSC">↻</button>
+              <button type="button" id="sendBscTelegram" class="iconBtn" title="Gửi báo cáo Giờ &amp; BSC lên Telegram" aria-label="Gửi báo cáo Giờ và BSC lên Telegram">✈</button>
+            </div>
+          </div>
+          <div class="miniProgress statsBar"><i id="statsStdBar"></i></div>
+          <p id="stats75Note" class="note compactNote" hidden></p>
+          <details class="bscExpand">
+            <summary id="statsMeta">Xem chi tiết giờ giao, tiến độ &amp; 6 tiêu chí BSC</summary>
+            <div class="statsExpandBody">
+              <div class="statsToolbarCompact">
+                <input id="statsMonth" type="month" aria-label="Chọn tháng thống kê">
+                <span id="statsBscPct" class="inlineBadge ok">—</span>
+              </div>
+              <div class="statsMainNums">
+                <div><small>THỰC HIỆN</small><strong id="statsActualH2">—</strong></div>
+                <div><small>GIỜ GIAO</small><strong id="statsSchedH">—</strong></div>
+                <div><small>QUỸ CHUẨN</small><strong id="statsStdH">—</strong></div>
+              </div>
+              <div class="statsGrid">
+                <div class="statTile"><small>Hoàn thành</small><strong id="statsDone">—</strong></div>
+                <div class="statTile ok"><small>Sớm hạn</small><strong id="statsEarly">—</strong></div>
+                <div class="statTile"><small>Đúng hạn</small><strong id="statsOntime">—</strong></div>
+                <div class="statTile warn"><small>Trễ / Quá hạn</small><strong id="statsLate">—</strong></div>
+              </div>
+              <div id="statsBscList">
+                <p class="note">Bấm ↻ để lấy dữ liệu BSC từ CDS.</p>
+              </div>
+            </div>
+          </details>
+        </div>
+
         <div class="row">
           <button id="checkNow" class="primary">Kiểm tra task ngay</button>
           <button id="clearLocks" title="Gỡ khóa nếu task từng bị kẹt khi đóng lỗi">Gỡ khóa đóng</button>
@@ -114,13 +156,27 @@
     </div>
 
     <div class="card">
-      <h2>Chế độ chạy</h2>
+      <h2>Chế độ chạy &amp; chu kỳ quét</h2>
       <label>
         Nơi chạy tự động (chỉ chọn 1 để tránh đóng trùng)
         <select id="runMode">
           <option value="local">Trình duyệt (Local — 1 phút/lần)</option>
-          <option value="worker">Vercel Server (24/7 — 15 phút/lần)</option>
+          <option value="worker">Vercel Server (24/7 — tối thiểu 15 phút/lần)</option>
         </select>
+      </label>
+      <label>
+        Chu kỳ quét task
+        <select id="scanIntervalMinutes">
+          <option value="15">15 phút (khuyến nghị tối ưu BSC)</option>
+          <option value="60">1 giờ</option>
+          <option value="180">3 giờ</option>
+          <option value="300">5 giờ</option>
+        </select>
+      </label>
+      <label class="switch">
+        <input id="adaptiveScan" type="checkbox" checked>
+        <span></span>
+        Tự tăng tốc về 15 phút khi có task chạy ≥ 85% (tránh lố giờ tụt BSC)
       </label>
     </div>
 
@@ -182,6 +238,20 @@
         </div>
       </label>
       <label>Chat ID<input id="tgChat" inputmode="numeric"></label>
+      <label class="switch">
+        <input id="bscNotifyDaily" type="checkbox" checked>
+        <span></span>
+        Tự đẩy báo cáo Giờ tháng &amp; BSC cuối ngày
+      </label>
+      <label>
+        Giờ gửi báo cáo BSC hàng ngày
+        <input id="bscNotifyTime" type="time" value="17:30">
+      </label>
+      <label class="switch">
+        <input id="bscNotifyOnDone" type="checkbox" checked>
+        <span></span>
+        Đính kèm tóm tắt Giờ tháng &amp; BSC khi đóng xong task
+      </label>
       <div class="row">
         <button type="button" id="testTelegram">Test gửi Telegram</button>
       </div>

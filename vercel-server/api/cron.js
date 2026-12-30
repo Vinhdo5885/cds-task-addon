@@ -31,8 +31,8 @@ export const POST = handleSchedule(async (metadata) => {
 
   const store = createBlobStateStore(process.env);
   try {
-    const result = await runScheduledCheck(process.env, store);
-    console.log(JSON.stringify({ level: 'info', message: 'schedule completed', executionId: metadata?.executionId, ok: result.ok, count: result.count }));
+    const result = await runScheduledCheck(process.env, store, { respectInterval: true });
+    console.log(JSON.stringify({ level: 'info', message: 'schedule completed', executionId: metadata?.executionId, ok: result.ok, skipped: Boolean(result.skipped), reason: result.reason || null, count: result.count ?? null }));
   } finally {
     await store.flush();
   }

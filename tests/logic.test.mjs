@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 
 import {
   normalizeDateYMD,
+  normalizeScanInterval,
+  normalizeMonthMMYYYY,
   parseVN,
   stateOf,
   endDateReached,
   extractForm,
   verifySecret,
   getLatestRunningStartMs,
+  loadMonthlyStats,
+  formatBscTelegramMessage,
+  maybeSendScheduledBscReport,
   check,
   startLogin,
   completeLogin,
@@ -938,5 +943,272 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
     );
     await check({}, store);
     assert.deepEqual(doingCalls, [503]);
+  });
+
+  it('normalizeScanInterval and normalizeMonthMMYYYY validate inputs safely', () => {
+    assert.equal(normalizeScanInterval(15), 15);
+    assert.equal(normalizeScanInterval('60'), 60);
+    assert.equal(normalizeScanInterval(180), 180);
+    assert.equal(normalizeScanInterval(300), 300);
+    assert.equal(normalizeScanInterval(42), 15);
+    assert.equal(normalizeScanInterval(undefined), 15);
+
+    const nowMs = Date.parse('2026-12-30T10:00:00+07:00');
+    assert.equal(normalizeMonthMMYYYY('', nowMs), '12/2026');
+    assert.equal(normalizeMonthMMYYYY('2026-11', nowMs), '11/2026');
+    assert.equal(normalizeMonthMMYYYY('5/2026', nowMs), '05/2026');
+    assert.equal(normalizeMonthMMYYYY('13/2026', nowMs), '12/2026');
+  });
+
+  it('loadMonthlyStats and formatBscTelegramMessage aggregate 4 APIs and warn below 75% standard hours', async () => {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('getDetailByMonth')) {
+        return jsonResp({
+          success: true,
+          data: [{
+            Month: '12/2026',
+            ActualHourNums: 120,
+            ScheduleHourNums: 168,
+            StandardHourNums: 184,
+            PercentActualSchedule: 71.43,
+            PercentActualStandard: 65.22,
+          }],
+        });
+      }
+      if (u.includes('getCountWorkingOverDue')) {
+        return jsonResp({ success: true, data: 1 });
+      }
+      if (u.includes('GetBscUserOfOneMonth')) {
+        return jsonResp({
+          success: true,
+          data: [{
+            bsc: 1.0078,
+            details: [
+              { stt: 1, field_name: 'Hiệu suất', tlht: 101.38, result: 0.1521, calculation_formula: 'F1' },
+              { stt: 2, field_name: 'Tiến độ công việc', tlht: 101.43, result: 0.4057, calculation_formula: 'F2' },
+            ],
+          }],
+        });
+      }
+      if (u.includes('GetStatisticalUserMonth')) {
+        return jsonResp({
+          success: true,
+          data: {
+            tong_cong_viec: 8,
+            cong_viec_hoan_thanh: 7,
+            cong_viec_hoan_thanh_som_han: 2,
+            cong_viec_hoan_thanh_dung_han: 4,
+            cong_viec_hoan_thanh_tre_han: 1,
+            tong_danh_gia_chat_luong: 21,
+            tong_diem_dinh_muc: 21,
+          },
+        });
+      }
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    const stats = await loadMonthlyStats({ token: 'tok', uid: 777, creds: {} }, '2026-12');
+    assert.equal(stats.month, '12/2026');
+    assert.equal(stats.hours.actual, 120);
+    assert.equal(stats.hours.missingFor75, 18);
+    assert.equal(stats.overdueCount, 1);
+    assert.equal(stats.bsc.score, 1.0078);
+    assert.equal(stats.bsc.details.length, 2);
+
+    const msg = formatBscTelegramMessage(stats);
+    assert.ok(msg.includes('120.00/184h'));
+    assert.ok(msg.includes('Dưới mốc 75%'));
+    assert.ok(msg.includes('18.00h'));
+    assert.ok(msg.includes('1.0078'));
+    assert.ok(msg.includes('Hiệu suất'));
+
+    // Partial failure (overdue fails) still returns valid stats
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('getCountWorkingOverDue')) return new Response('err', { status: 500 });
+      if (u.includes('getDetailByMonth')) return jsonResp({ success: true, data: [{ ActualHourNums: 165, ScheduleHourNums: 168, StandardHourNums: 184 }] });
+      if (u.includes('GetBscUserOfOneMonth')) return jsonResp({ success: true, data: [] });
+      if (u.includes('GetStatisticalUserMonth')) return jsonResp({ success: true, data: { tong_cong_viec: 5, cong_viec_hoan_thanh: 5 } });
+      return jsonResp({ ok: true });
+    };
+    const partial = await loadMonthlyStats({ token: 'tok', uid: 777, creds: {} }, '12/2026');
+    assert.equal(partial.hours.actual, 165);
+    assert.equal(partial.hours.missingFor75, 0);
+    assert.equal(partial.overdueCount, 0);
+    assert.equal(partial.bsc.score, null);
+  });
+
+  it('respects scanIntervalMinutes, boosts to 15m at >=85%, and sends daily BSC report once per day', async () => {
+    const baseMs = Date.parse('2026-12-30T17:35:00+07:00');
+    const store = createMemoryStateStore({
+      cdsToken: 'tok',
+      cdsUserId: '777',
+      config: JSON.stringify({
+        settings: {
+          scanIntervalMinutes: 180,
+          adaptiveScan: true,
+          bscNotifyDaily: true,
+          bscNotifyTime: '17:30',
+        },
+        credentials: { telegramToken: 'bot', telegramChatId: '555' },
+      }),
+      lastCheck: JSON.stringify({
+        at: baseMs - 30 * 60 * 1000,
+        count: 1,
+        maxRunningPct: 50,
+      }),
+    });
+
+    const tgMessages = [];
+    let taskReportCalls = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://api.telegram.org/')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return jsonResp({ ok: true });
+      }
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        taskReportCalls += 1;
+        return jsonResp({ success: true, data: { doing_assignee_task: [] } });
+      }
+      if (u.includes('getDetailByMonth')) {
+        return jsonResp({ success: true, data: [{ ActualHourNums: 165.71, ScheduleHourNums: 168, StandardHourNums: 184, PercentActualSchedule: 98.64, PercentActualStandard: 90.06 }] });
+      }
+      if (u.includes('getCountWorkingOverDue')) return jsonResp({ success: true, data: 0 });
+      if (u.includes('GetBscUserOfOneMonth')) return jsonResp({ success: true, data: [{ bsc: 1.0078, details: [] }] });
+      if (u.includes('GetStatisticalUserMonth')) return jsonResp({ success: true, data: { tong_cong_viec: 8, cong_viec_hoan_thanh: 7 } });
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    // 30m < 180m -> skips task scan, STILL sends daily BSC report at 17:35
+    const r1 = await runScheduledCheck({}, store, { respectInterval: true, nowMs: baseMs });
+    assert.equal(r1.skipped, true);
+    assert.equal(r1.effectiveIntervalMin, 180);
+    assert.equal(taskReportCalls, 0);
+    assert.equal(r1.bscReport.sent, true);
+    assert.equal(tgMessages.length, 1);
+    assert.ok(tgMessages[0].includes('Tổng kết ngày 30/12/2026'));
+
+    // Second call same day -> MUST NOT send duplicate BSC report
+    const r2 = await maybeSendScheduledBscReport({}, store, { nowMs: baseMs + 15 * 60 * 1000 });
+    assert.equal(r2.sent, false);
+    assert.equal(r2.reason, 'already_sent');
+
+    // When maxRunningPct >= 85%, adaptive boost forces 15m interval so 30m triggers task scan
+    await store.put('lastCheck', JSON.stringify({ at: baseMs - 30 * 60 * 1000, count: 1, maxRunningPct: 88 }));
+    const r3 = await runScheduledCheck({}, store, { respectInterval: true, nowMs: baseMs });
+    assert.equal(r3.skipped, undefined);
+    assert.equal(taskReportCalls, 1);
+  });
+
+  it('/admin/bsc, /admin/bsc-notify, Telegram /bsc, and completeTaskFlow BSC summary all work', async () => {
+    const store = createMemoryStateStore({
+      cdsToken: 'tok',
+      cdsUserId: '777',
+      config: JSON.stringify({
+        settings: {
+          autoDone: true,
+          closeOnEndDate: false,
+          percent: 99,
+          content: 'Done {{code}}',
+          bscNotifyOnDone: true,
+        },
+        credentials: { telegramToken: 'bot', telegramChatId: '555' },
+      }),
+    });
+    const env = { SYNC_KEY: 'sk-bsc' };
+    const tgMessages = [];
+    const seenMonths = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://api.telegram.org/')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return jsonResp({ ok: true });
+      }
+      if (u.includes('getDetailByMonth')) {
+        const m = new URL(u).searchParams.get('month');
+        seenMonths.push(m);
+        return jsonResp({ success: true, data: [{ ActualHourNums: 165.71, ScheduleHourNums: 168, StandardHourNums: 184, PercentActualSchedule: 98.64, PercentActualStandard: 90.06 }] });
+      }
+      if (u.includes('getCountWorkingOverDue')) return jsonResp({ success: true, data: 0 });
+      if (u.includes('GetBscUserOfOneMonth')) return jsonResp({ success: true, data: [{ bsc: 1.0078, details: [{ stt: 1, field_name: 'Hiệu suất', tlht: 101.38, result: 0.1521 }] }] });
+      if (u.includes('GetStatisticalUserMonth')) return jsonResp({ success: true, data: { tong_cong_viec: 8, cong_viec_hoan_thanh: 7 } });
+      if (u.includes('GetReportTaskByUserCurrentFunc')) {
+        return jsonResp({
+          success: true,
+          data: {
+            doing_assignee_task: [{
+              task_id: 901,
+              code: '000.901',
+              task_name: 'BSC done test',
+              assignee_id: 777,
+              status_id: 2,
+              running_flag: 1,
+              actual_execution_time: 23.9,
+              planned_duration_time: 24,
+            }],
+          },
+        });
+      }
+      if (u.includes('GetTaskLog')) return jsonResp({ success: true, data: [] });
+      if (u.includes('GetTaskComment')) return jsonResp({ success: true, data: [] });
+      if (u.includes('AddTaskComment')) return jsonResp({ success: true, data: '1' });
+      if (u.includes('DoneTask')) return jsonResp({ success: true, data: '1' });
+      throw new Error('Unexpected URL: ' + u);
+    };
+
+    // Auth required
+    const rDeny = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/bsc'),
+      env,
+      store
+    );
+    assert.equal(rDeny.status, 401);
+
+    // GET /admin/bsc
+    const rBsc = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/bsc?month=2026-11', {
+        headers: { Authorization: 'Bearer sk-bsc' },
+      }),
+      env,
+      store
+    );
+    assert.equal(rBsc.status, 200);
+    const bscJson = await rBsc.json();
+    assert.equal(bscJson.ok, true);
+    assert.equal(bscJson.month, '11/2026');
+    assert.equal(bscJson.bsc.score, 1.0078);
+
+    // POST /admin/bsc-notify
+    const rNotify = await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/admin/bsc-notify', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sk-bsc', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ month: '12/2026' }),
+      }),
+      env,
+      store
+    );
+    assert.equal(rNotify.status, 200);
+    assert.equal((await rNotify.json()).sent, true);
+
+    // Telegram /bsc 11/2026
+    await handleHttpRequest(
+      new Request('https://cds-vercel-relay.vercel.app/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: { chat: { id: 555 }, text: '/bsc 11/2026' } }),
+      }),
+      env,
+      store
+    );
+    assert.ok(seenMonths.includes('11/2026'));
+    assert.ok(tgMessages.some((m) => m.includes('Điểm BSC tháng 11/2026')));
+
+    // completeTaskFlow attaches monthly BSC line
+    await check(env, store, { nowMs: Date.parse('2026-12-30T10:00:00+07:00') });
+    assert.ok(tgMessages.some((m) => m.includes('Đã báo hoàn thành task') && m.includes('BSC: 1.0078')));
   });
 });

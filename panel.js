@@ -112,6 +112,11 @@ function stateBadge(state) {
 function settings() {
   return {
     runMode: $('runMode').value === 'worker' ? 'worker' : 'local',
+    scanIntervalMinutes: Number($('scanIntervalMinutes').value) || 15,
+    adaptiveScan: $('adaptiveScan').checked,
+    bscNotifyDaily: $('bscNotifyDaily').checked,
+    bscNotifyTime: $('bscNotifyTime').value || '17:30',
+    bscNotifyOnDone: $('bscNotifyOnDone').checked,
     autoSyncToken: $('autoSyncToken').checked,
     quietHours: $('quietHours').checked,
     autoDone: $('autoDone').checked,
@@ -252,12 +257,13 @@ function renderTasks(tasks) {
       const tone = barToneClass(t);
       const moveButtons =
         i >= 0
-          ? `<button class="miniBtn" data-up="${t.id}" title="Đẩy lên" ${i === 0 ? 'disabled' : ''}>↑</button>
-             <button class="miniBtn" data-down="${t.id}" title="Đẩy xuống" ${i === q.length - 1 ? 'disabled' : ''}>↓</button>`
+          ? `<button class="iconBtn" data-up="${t.id}" title="Đẩy lên trong hàng đợi" aria-label="Đẩy lên" ${i === 0 ? 'disabled' : ''}>↑</button>
+             <button class="iconBtn" data-down="${t.id}" title="Đẩy xuống trong hàng đợi" aria-label="Đẩy xuống" ${i === q.length - 1 ? 'disabled' : ''}>↓</button>`
           : '';
-      const actionBtn = isDone
-        ? `<button class="btnDone" disabled>✓ Đã xong</button>`
-        : `<button class="${t.state === 'run' ? 'btnPause' : 'btnStart'}" data-toggle="${t.id}">${t.state === 'run' ? 'Dừng' : 'Chạy'}</button>`;
+      const actionBtns = isDone
+        ? `<button class="iconBtn iconDone" disabled title="Đã hoàn thành" aria-label="Đã hoàn thành">✓</button>`
+        : `<button class="iconBtn ${t.state === 'run' ? 'iconPause' : 'iconStart'}" data-toggle="${t.id}" title="${t.state === 'run' ? 'Tạm dừng task' : 'Chạy task'}" aria-label="${t.state === 'run' ? 'Tạm dừng task' : 'Chạy task'}">${t.state === 'run' ? '⏸' : '▶'}</button>
+           <button class="iconBtn iconClose" data-done="${t.id}" data-code="${esc(t.code)}" data-pct="${t.pct}" title="Ghi nội dung &amp; báo hoàn thành task" aria-label="Đóng task">✓</button>`;
 
       return `<div class="taskCard state-${t.state}">
         <div class="taskRow">
@@ -273,10 +279,12 @@ function renderTasks(tasks) {
             <div class="miniProgress"><i class="${tone}" style="width:${Math.min(100, Math.max(0, t.pct))}%"></i></div>
           </div>
           <div class="taskActions">
-            ${actionBtn}
+            <div class="miniRow">
+              ${actionBtns}
+            </div>
             <div class="miniRow">
               ${moveButtons}
-              ${!isDone ? `<button class="miniBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng">${hasNote ? '✎*' : '✎'}</button>` : ''}
+              ${!isDone ? `<button class="iconBtn" data-note-toggle="${t.id}" title="Ghi chú hoàn thành riêng" aria-label="Ghi chú riêng">${hasNote ? '✎*' : '✎'}</button>` : ''}
             </div>
           </div>
         </div>
@@ -384,6 +392,33 @@ function renderTasks(tasks) {
       }
     };
   });
+
+  document.querySelectorAll('[data-done]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = Number(btn.dataset.done);
+      const code = btn.dataset.code || String(id);
+      const pct = btn.dataset.pct || '0';
+      if (!confirm(`Ghi nội dung và báo hoàn thành task ${code} (${pct}%)?`)) {
+        return;
+      }
+      await saveLocalSettings(false);
+      btn.disabled = true;
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'DONE_TASK', id });
+        log(res);
+        if (res?.ok) {
+          showToast(`Đã báo hoàn thành task ${code}.`, 'ok');
+          const refreshed = await chrome.runtime.sendMessage({ type: 'CHECK_NOW', readOnly: true });
+          log(refreshed);
+          loadMonthlyStats(true).catch(() => {});
+        }
+      } catch (e) {
+        showToast('Lỗi đóng task: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  });
 }
 
 function generateWebhookSecret() {
@@ -430,6 +465,11 @@ async function syncToCloud(options = {}) {
   const payload = {
     settings: {
       runMode: v.runMode,
+      scanIntervalMinutes: v.scanIntervalMinutes,
+      adaptiveScan: v.adaptiveScan,
+      bscNotifyDaily: v.bscNotifyDaily,
+      bscNotifyTime: v.bscNotifyTime,
+      bscNotifyOnDone: v.bscNotifyOnDone,
       quietHours: v.quietHours,
       autoDone: v.autoDone,
       autoNext: v.autoNext,
@@ -509,7 +549,9 @@ function renderCloudStatus(status) {
   const rows = [
     ['Phiên bản Server', status.version || '—'],
     ['Lưu trữ Blob', status.blobConfigured ? 'Private Blob ✅' : 'Chưa gắn Blob ⚠'],
-    ['Nhịp quét tự động', status.scheduleCadence ? `${status.scheduleCadence}/lần (Vercel)` : '—'],
+    ['Chu kỳ quét', status.scanIntervalMinutes ? `${status.scanIntervalMinutes} phút${status.adaptiveScan ? ' (tự tăng tốc ≥85%)' : ''}` : '—'],
+    ['Báo cáo BSC ngày', status.bscNotifyDaily ? `Bật (${status.bscNotifyTime || '17:30'})` : 'Tắt'],
+    ['Nhịp lịch Vercel', status.scheduleCadence ? `${status.scheduleCadence}/lần (trigger)` : '—'],
     ['Phiên CDS (Token)', status.hasToken ? 'Đã có ✅' : 'Chưa có ⚠'],
     ['CDS User ID', status.hasUserId ? 'Đã có ✅' : 'Chưa có ⚠'],
     ['Tài khoản CAS', status.hasCredentials ? 'Đã cấu hình ✅' : 'Thiếu ⚠'],
@@ -618,10 +660,165 @@ async function runServerCheckNow() {
   }
 }
 
+function defaultMonthValue() {
+  const vn = new Date(Date.now() + 7 * 3600 * 1000);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function renderMonthlyStats(data) {
+  const h = data.hours || {};
+  const b = data.bsc || {};
+  const s = data.summary || {};
+
+  $('statsTitle').textContent = `THÁNG ${data.month || '—'}`;
+  $('statsMeta').textContent = `Chi tiết tháng ${data.month || '—'} · ${s.done || 0}/${s.total || 0} việc xong`;
+  $('statsBscScore').textContent =
+    b.score !== null && b.score !== undefined ? Number(b.score).toFixed(3) : '—';
+
+  $('statsActualH').textContent = `${Number(h.actual || 0).toFixed(2)}/${Number(h.standard || 0).toFixed(0)}h`;
+  $('statsActualH2').textContent = `${Number(h.actual || 0).toFixed(2)}h`;
+  $('statsSchedH').textContent = `${Number(h.schedule || 0).toFixed(2)}h`;
+  $('statsStdH').textContent = `${Number(h.standard || 0).toFixed(0)}h`;
+
+  const stdPct = Number(h.pctStandard || 0);
+  const stdBadge = $('statsStdPct');
+  stdBadge.textContent = `${stdPct.toFixed(1)}%`;
+  stdBadge.className = `inlineBadge ${stdPct >= 75 ? 'ok' : 'warn'}`;
+
+  const bar = $('statsStdBar');
+  bar.style.width = Math.min(100, Math.max(0, stdPct)) + '%';
+  bar.className = stdPct >= 100 ? 'hot' : stdPct >= 75 ? 'done' : 'warn';
+
+  const note75 = $('stats75Note');
+  if (h.standard > 0 && h.missingFor75 > 0) {
+    note75.textContent = `⚠ Dưới mốc 75% quỹ chuẩn (${(h.standard * 0.75).toFixed(1)}h). Cần thêm ${Number(h.missingFor75).toFixed(2)}h để tính đầy đủ điểm Hiệu suất BSC.`;
+    note75.hidden = false;
+  } else {
+    note75.hidden = true;
+  }
+
+  $('statsDone').textContent = `${s.done || 0}/${s.total || 0}`;
+  $('statsEarly').textContent = String(s.early || 0);
+  $('statsOntime').textContent = String(s.ontime || 0);
+  $('statsLate').textContent = `${s.late || 0} / ${data.overdueCount || 0}`;
+
+  const bscBadge = $('statsBscPct');
+  if (b.score !== null && b.score !== undefined) {
+    bscBadge.textContent = `${Number(b.pct ?? b.score * 100).toFixed(2)}%`;
+    bscBadge.className = `inlineBadge ${Number(b.score) >= 1 ? 'ok' : 'warn'}`;
+  } else {
+    bscBadge.textContent = 'Chưa có';
+    bscBadge.className = 'inlineBadge warn';
+  }
+
+  const list = $('statsBscList');
+  const details = Array.isArray(b.details) ? b.details : [];
+  if (!details.length) {
+    list.innerHTML = '<p class="note">Chưa có chi tiết điểm BSC cho tháng này.</p>';
+    return;
+  }
+  list.innerHTML = details
+    .map((d) => {
+      const tlht = Number(d.tlht || 0);
+      const tone = tlht >= 100 ? 'done' : tlht >= 75 ? '' : 'warn';
+      const formulaHtml = d.formula
+        ? `<details class="bscFormula"><summary>Công thức tính</summary><p>${esc(d.formula)}</p></details>`
+        : '';
+      return `<div class="bscItem">
+        <div class="bscTop">
+          <strong>${esc(d.stt ? d.stt + '. ' : '')}${esc(d.fieldName)}</strong>
+          <span>${tlht.toFixed(2)}% · ${Number(d.result || 0).toFixed(4)}</span>
+        </div>
+        <div class="miniProgress"><i class="${tone}" style="width:${Math.min(100, Math.max(0, tlht))}%"></i></div>
+        ${formulaHtml}
+      </div>`;
+    })
+    .join('');
+}
+
+async function loadMonthlyStats(silent = false) {
+  const monthInput = $('statsMonth');
+  if (!monthInput.value) monthInput.value = defaultMonthValue();
+  const monthVal = monthInput.value;
+  const btn = $('refreshStats');
+  if (!silent) btn.disabled = true;
+  try {
+    const v = settings();
+    let data = null;
+
+    if (hasCdsSession) {
+      const res = await chrome.runtime.sendMessage({ type: 'GET_MONTHLY_STATS', month: monthVal });
+      if (res?.ok) data = res;
+    }
+
+    if (!data && v.workerUrl && v.syncKey && !v.workerUrl.includes('.workers.dev')) {
+      const r = await fetch(`${v.workerUrl}/admin/bsc?month=${encodeURIComponent(monthVal)}`, {
+        headers: { Authorization: 'Bearer ' + v.syncKey },
+      });
+      const json = await r.json().catch(() => ({}));
+      if (r.ok && json.ok) data = json;
+      else if (!silent) throw new Error(json.error || `HTTP ${r.status}`);
+    }
+
+    if (!data) {
+      throw new Error('Chưa có phiên CDS hoặc chưa kết nối Vercel Server.');
+    }
+
+    renderMonthlyStats(data);
+    if (!silent) showToast(`Đã tải thống kê tháng ${data.month}.`, 'ok');
+  } catch (e) {
+    if (!silent) showToast('Lỗi tải thống kê: ' + e.message, 'err');
+  } finally {
+    if (!silent) btn.disabled = false;
+  }
+}
+
+async function sendBscTelegramNow() {
+  const monthVal = $('statsMonth').value || defaultMonthValue();
+  const btn = $('sendBscTelegram');
+  btn.disabled = true;
+  try {
+    const v = await saveLocalSettings(false);
+    if (v.workerUrl && v.syncKey && !v.workerUrl.includes('.workers.dev')) {
+      const r = await fetch(`${v.workerUrl}/admin/bsc-notify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + v.syncKey,
+        },
+        body: JSON.stringify({ month: monthVal }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        throw new Error(j.error || `HTTP ${r.status}`);
+      }
+      if (j.stats) renderMonthlyStats(j.stats);
+      showToast(`Đã gửi báo cáo Giờ & BSC tháng ${j.stats?.month || monthVal} lên Telegram.`, 'ok');
+      return;
+    }
+    const res = await chrome.runtime.sendMessage({ type: 'SEND_BSC_TELEGRAM', month: monthVal });
+    if (!res?.ok) throw new Error(res?.error || 'Không gửi được Telegram.');
+    if (res.stats) renderMonthlyStats(res.stats);
+    showToast(`Đã gửi báo cáo Giờ & BSC tháng ${res.stats?.month || monthVal} lên Telegram.`, 'ok');
+  } catch (e) {
+    showToast('Gửi Telegram lỗi: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function load() {
   const s = await chrome.storage.local.get(['settings', 'lastCloudSyncAt']);
   const v = s.settings || {};
   $('runMode').value = v.runMode === 'worker' ? 'worker' : 'local';
+  $('scanIntervalMinutes').value = String([15, 60, 180, 300].includes(Number(v.scanIntervalMinutes)) ? Number(v.scanIntervalMinutes) : 15);
+  $('adaptiveScan').checked = v.adaptiveScan !== false;
+  $('bscNotifyDaily').checked = v.bscNotifyDaily !== false;
+  $('bscNotifyTime').value = v.bscNotifyTime || '17:30';
+  $('bscNotifyOnDone').checked = v.bscNotifyOnDone !== false;
+  $('statsMonth').value = defaultMonthValue();
   $('autoSyncToken').checked = v.autoSyncToken !== false;
   $('quietHours').checked = v.quietHours !== false;
   $('autoDone').checked = Boolean(v.autoDone);
@@ -655,11 +852,18 @@ async function load() {
   } else if (v.workerUrl && v.syncKey) {
     testWorker(true).catch(() => {});
   }
+  if (hasCdsSession || (v.workerUrl && v.syncKey && !v.workerUrl.includes('.workers.dev'))) {
+    loadMonthlyStats(true).catch(() => {});
+  }
 }
 
 document.querySelectorAll('nav button').forEach((b) => {
   b.onclick = () => switchTab(b.dataset.tab);
 });
+
+$('refreshStats').onclick = () => loadMonthlyStats(false);
+$('statsMonth').onchange = () => loadMonthlyStats(false);
+$('sendBscTelegram').onclick = () => sendBscTelegramNow();
 
 document.querySelectorAll('#taskFilters .filterBtn').forEach((btn) => {
   btn.onclick = () => {

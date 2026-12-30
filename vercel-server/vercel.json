@@ -22,6 +22,8 @@
     { "source": "/admin/config", "destination": "/api/admin/config" },
     { "source": "/admin/session", "destination": "/api/admin/session" },
     { "source": "/admin/check", "destination": "/api/admin/check" },
+    { "source": "/admin/bsc", "destination": "/api/admin/bsc" },
+    { "source": "/admin/bsc-notify", "destination": "/api/admin/bsc-notify" },
     { "source": "/telegram", "destination": "/api/telegram" }
   ]
 }

@@ -6,6 +6,10 @@ const DONE_LOCK_TTL_MS = 24 * 3600 * 1000;
 const PAUSE_LOCK_TTL_MS = 24 * 3600 * 1000;
 const ALERT_TTL_MS = 7 * 24 * 3600 * 1000;
 const SAFETY_PAUSE_PCT = 98.5;
+const ADAPTIVE_BOOST_PCT = 85;
+const ALLOWED_SCAN_INTERVALS = [15, 60, 180, 300];
+const DEFAULT_BSC_NOTIFY_TIME = '17:30';
+const BSC_DAILY_END_HOUR = 22;
 const MAX_KNOWN_TASKS = 200;
 const REQUEST_TIMEOUT_MS = 15000;
 const RETRY_DELAYS_MS = [1200, 2200];
@@ -83,6 +87,29 @@ function normalizeDateYMD(raw) {
     return `${iso[1]}-${iso[2]}-${iso[3]}`;
   }
   return '';
+}
+
+function normalizeScanInterval(raw) {
+  const n = Number(raw);
+  return ALLOWED_SCAN_INTERVALS.includes(n) ? n : 15;
+}
+
+function normalizeMonthMMYYYY(raw, nowMs = Date.now()) {
+  const s = String(raw || '').trim();
+  if (s) {
+    const mmyyyy = /^(\d{1,2})\/(\d{4})$/.exec(s);
+    if (mmyyyy) {
+      const m = Number(mmyyyy[1]);
+      if (m >= 1 && m <= 12) return `${pad2(m)}/${mmyyyy[2]}`;
+    }
+    const yyyymm = /^(\d{4})-(\d{1,2})$/.exec(s);
+    if (yyyymm) {
+      const m = Number(yyyymm[2]);
+      if (m >= 1 && m <= 12) return `${pad2(m)}/${yyyymm[1]}`;
+    }
+  }
+  const p = vnParts(nowMs);
+  return `${pad2(p.month)}/${p.year}`;
 }
 
 function parseVN(raw) {
@@ -267,10 +294,177 @@ function getLatestRunningStartMs(logs) {
   return parseVN(last.create_day);
 }
 
-async function runScheduledCheck() {
+async function loadMonthlyStatsLocal(monthRaw = '', nowMs = Date.now()) {
+  const st = await sessionStore();
+  const { cdsSession } = await st.get('cdsSession');
   const { settings = {} } = await chrome.storage.local.get('settings');
-  const readOnly = settings.runMode === 'worker' && Boolean(settings.workerUrl);
-  return checkTasks(readOnly);
+  const uid = Number(cdsSession?.userId || settings.cdsUserId) || 0;
+  if (!uid) {
+    throw new Error('Thiếu CDS User ID — hãy đăng nhập cds.hcmict.io hoặc điền trong Cấu hình');
+  }
+  const month = normalizeMonthMMYYYY(monthRaw, nowMs);
+  const encodedMonth = encodeURIComponent(month);
+
+  const [detailRes, overdueRes, bscRes, statRes] = await Promise.allSettled([
+    api(`report/dashboard/DashboardQLCV/getDetailByMonth?month=${encodedMonth}&assignee_id=${uid}`),
+    api(`report/dashboard/DashboardQLCV/getCountWorkingOverDue?assignee_id=${uid}`),
+    api(`revenue/DashboardBscUser/GetBscUserOfOneMonth?month=${encodedMonth}&assignee_id=${uid}`),
+    api(`revenue/DashboardBscUser/GetStatisticalUserMonth?assignee_id=${uid}&month=${encodedMonth}`),
+  ]);
+
+  const results = [detailRes, overdueRes, bscRes, statRes];
+  if (results.every((r) => r.status === 'rejected')) {
+    const firstErr = results[0].reason;
+    throw firstErr instanceof Error ? firstErr : new Error(String(firstErr || 'Không tải được thống kê CDS'));
+  }
+
+  const detailRow =
+    detailRes.status === 'fulfilled' && Array.isArray(detailRes.value) && detailRes.value[0]
+      ? detailRes.value[0]
+      : null;
+  const statObj =
+    statRes.status === 'fulfilled' && statRes.value && typeof statRes.value === 'object'
+      ? statRes.value
+      : null;
+  const bscRow =
+    bscRes.status === 'fulfilled' && Array.isArray(bscRes.value) && bscRes.value[0]
+      ? bscRes.value[0]
+      : null;
+
+  const actual = Number(detailRow?.ActualHourNums ?? statObj?.tong_thoi_gian_thuc_hien ?? 0) || 0;
+  const schedule = Number(detailRow?.ScheduleHourNums ?? statObj?.tong_thoi_gian_giao ?? 0) || 0;
+  const standard = Number(detailRow?.StandardHourNums ?? statObj?.quy_thoi_gian_tieu_chuan ?? 0) || 0;
+  const pctSchedule =
+    detailRow?.PercentActualSchedule !== undefined
+      ? Number(detailRow.PercentActualSchedule) || 0
+      : schedule > 0
+        ? Math.round((actual / schedule) * 10000) / 100
+        : 0;
+  const pctStandard =
+    detailRow?.PercentActualStandard !== undefined
+      ? Number(detailRow.PercentActualStandard) || 0
+      : standard > 0
+        ? Math.round((actual / standard) * 10000) / 100
+        : 0;
+  const target75 = standard * 0.75;
+  const missingFor75 = standard > 0 && actual < target75 ? Math.round((target75 - actual) * 100) / 100 : 0;
+
+  const overdueCount = overdueRes.status === 'fulfilled' ? Number(overdueRes.value) || 0 : 0;
+  const bscScore = bscRow?.bsc !== undefined && bscRow?.bsc !== null ? Number(bscRow.bsc) || 0 : null;
+  const bscPct = bscScore !== null ? Math.round(bscScore * 10000) / 100 : null;
+  const bscDetails = Array.isArray(bscRow?.details)
+    ? bscRow.details.map((d) => ({
+        stt: Number(d.stt) || 0,
+        fieldName: String(d.field_name || ''),
+        tlht: Number(d.tlht) || 0,
+        result: Number(d.result) || 0,
+        formula: String(d.calculation_formula || ''),
+      }))
+    : [];
+
+  return {
+    month,
+    hours: {
+      actual: Math.round(actual * 100) / 100,
+      schedule: Math.round(schedule * 100) / 100,
+      standard: Math.round(standard * 100) / 100,
+      pctSchedule: Math.round(pctSchedule * 100) / 100,
+      pctStandard: Math.round(pctStandard * 100) / 100,
+      missingFor75,
+    },
+    overdueCount,
+    bsc: { score: bscScore, pct: bscPct, details: bscDetails },
+    summary: {
+      total: Number(statObj?.tong_cong_viec) || 0,
+      done: Number(statObj?.cong_viec_hoan_thanh) || 0,
+      undone: Number(statObj?.cong_viec_chua_hoan_thanh) || 0,
+      early: Number(statObj?.cong_viec_hoan_thanh_som_han) || 0,
+      ontime: Number(statObj?.cong_viec_hoan_thanh_dung_han) || 0,
+      late: Number(statObj?.cong_viec_hoan_thanh_tre_han) || 0,
+      undoneLate: Number(statObj?.cong_viec_chua_hoan_thanh_tre_han) || 0,
+      ratingSum: Number(statObj?.tong_danh_gia_chat_luong) || 0,
+      ratingQuota: Number(statObj?.tong_diem_dinh_muc) || 0,
+      violations: Number(statObj?.tong_vi_pham) || 0,
+      dissatisfied: Number(statObj?.tong_khong_hai_long) || 0,
+    },
+  };
+}
+
+function formatBscTelegramMessage(stats, options = {}) {
+  const title = options.title || `📊 Báo cáo Giờ làm & BSC tháng ${stats.month}`;
+  const h = stats.hours || {};
+  const s = stats.summary || {};
+  const b = stats.bsc || {};
+
+  const lines = [
+    title,
+    `• Giờ thực hiện: ${Number(h.actual || 0).toFixed(2)}/${h.standard || 0}h chuẩn (${Number(h.pctStandard || 0).toFixed(2)}%)`,
+    `• So với giờ giao: ${Number(h.actual || 0).toFixed(2)}/${h.schedule || 0}h (${Number(h.pctSchedule || 0).toFixed(2)}%)`,
+  ];
+  if (h.standard > 0 && h.missingFor75 > 0) {
+    lines.push(`⚠ Dưới mốc 75% quỹ chuẩn — còn thiếu ${Number(h.missingFor75).toFixed(2)}h để tính đầy đủ Hiệu suất`);
+  }
+  lines.push(
+    `• Công việc: ${s.done || 0}/${s.total || 0} xong (sớm ${s.early || 0} · đúng ${s.ontime || 0} · trễ ${s.late || 0} · quá hạn ${stats.overdueCount || 0})`
+  );
+  if (b.score !== null && b.score !== undefined) {
+    lines.push('', `🏆 Điểm BSC tháng ${stats.month}: ${Number(b.score).toFixed(4)} (${Number(b.pct ?? b.score * 100).toFixed(2)}%)`);
+    for (const d of b.details || []) {
+      lines.push(`  - ${d.fieldName}: ${Number(d.tlht).toFixed(2)}% (điểm ${Number(d.result).toFixed(4)})`);
+    }
+  } else {
+    lines.push('', `ℹ Chưa có dữ liệu điểm BSC tháng ${stats.month}.`);
+  }
+  return lines.join('\n');
+}
+
+async function maybeSendLocalDailyBsc(nowMs = Date.now()) {
+  const stored = await chrome.storage.local.get(['settings', 'bscReportDate']);
+  const s = stored.settings || {};
+  if (s.bscNotifyDaily === false || !s.tgToken || !s.tgChat) return;
+  const vn = vnParts(nowMs);
+  if (vn.hours >= BSC_DAILY_END_HOUR) return;
+  if (!closeTimeReached(s.bscNotifyTime || DEFAULT_BSC_NOTIFY_TIME, nowMs)) return;
+  if (stored.bscReportDate === vn.ymd) return;
+  const stats = await loadMonthlyStatsLocal('', nowMs);
+  await telegram(
+    formatBscTelegramMessage(stats, {
+      title: `📊 Tổng kết ngày ${vn.dmy} (Tháng ${stats.month})`,
+    }),
+    s
+  );
+  await chrome.storage.local.set({ bscReportDate: vn.ymd });
+}
+
+async function runScheduledCheck() {
+  const stored = await chrome.storage.local.get(['settings', 'lastLocalCheckAt', 'lastMaxRunningPct']);
+  const settings = stored.settings || {};
+  const isWorkerMode = settings.runMode === 'worker' && Boolean(settings.workerUrl);
+  const readOnly = isWorkerMode;
+  const nowMs = Date.now();
+
+  if (!isWorkerMode) {
+    const scanIntervalMinutes = normalizeScanInterval(settings.scanIntervalMinutes);
+    const adaptiveScan = settings.adaptiveScan !== false;
+    const effectiveMin =
+      adaptiveScan && Number(stored.lastMaxRunningPct) >= ADAPTIVE_BOOST_PCT
+        ? 1
+        : scanIntervalMinutes;
+    if (
+      stored.lastLocalCheckAt &&
+      effectiveMin > 1 &&
+      nowMs - Number(stored.lastLocalCheckAt) < (effectiveMin - 0.2) * 60 * 1000
+    ) {
+      await maybeSendLocalDailyBsc(nowMs).catch(() => {});
+      return { ok: true, skipped: true, reason: 'interval_not_due' };
+    }
+  }
+
+  const res = await checkTasks(readOnly);
+  if (!isWorkerMode && res?.ok) {
+    await maybeSendLocalDailyBsc(nowMs).catch(() => {});
+  }
+  return res;
 }
 
 async function toggleTask(id) {
@@ -288,6 +482,102 @@ async function toggleTask(id) {
     return { ok: true, action: wasRun ? 'pause' : 'start', id: Number(id) };
   } catch (e) {
     await telegram('❌ Lỗi thao tác task ' + id + ': ' + e.message);
+    return { ok: false, error: e.message };
+  }
+}
+
+async function doneTaskManual(id) {
+  const taskId = Number(id);
+  try {
+    const r = await checkTasks(true);
+    if (!r.ok) throw new Error(r.error || 'Không tải được danh sách task');
+    const tasks = r.tasks || [];
+    const t = tasks.find((x) => Number(x.id) === taskId);
+    if (!t) throw new Error('Không tìm thấy task ' + taskId);
+    if (t.state === 'done') {
+      return { ok: false, error: 'Task đã hoàn thành rồi' };
+    }
+
+    const stored = await chrome.storage.local.get(['settings', 'doneLocks']);
+    const settings = stored.settings || {};
+    const noteTemplate = settings.taskNotes?.[String(taskId)] || settings.content || '';
+    const commentText = renderContent(noteTemplate, { code: t.code, task_name: t.name });
+    if (!commentText) {
+      return {
+        ok: false,
+        error: 'Chưa có nội dung hoàn thành — bấm ✎ nhập ghi chú riêng hoặc điền trong Cấu hình',
+      };
+    }
+
+    const alreadyCommented = await hasExistingComment(taskId, commentText);
+    if (!alreadyCommented) {
+      const c = await api('work/TaskComment/AddTaskComment', {
+        comment: commentText,
+        task_id: taskId,
+        file_attachment_ids: [],
+      });
+      if (String(c) !== '1') {
+        throw new Error('CDS không xác nhận nội dung hoàn thành');
+      }
+    }
+
+    if (t.state === 'pause') {
+      const resumeRes = await api('work/Task/DoingTask', { task_id: taskId });
+      if (String(resumeRes) !== '1') {
+        throw new Error('CDS không xác nhận bật lại task trước khi hoàn thành');
+      }
+    }
+
+    const doneRes = await api('work/Task/DoneTask', { task_id: taskId });
+    if (String(doneRes) !== '1') {
+      throw new Error('CDS không xác nhận hoàn thành task');
+    }
+
+    const nowMs = Date.now();
+    const doneLocks = pruneLocks(stored.doneLocks, DONE_LOCK_TTL_MS, nowMs);
+    doneLocks[taskId] = nowMs;
+
+    let queue = Array.isArray(settings.queue) ? settings.queue.map(Number) : [];
+    const storagePatch = { doneLocks };
+    if (queue.includes(taskId)) {
+      queue = queue.filter((qId) => qId !== taskId);
+      storagePatch.settings = { ...settings, queue };
+    }
+
+    let nextMsg = '';
+    if (settings.autoNext && queue.length) {
+      const next = queue
+        .map((qId) => tasks.find((y) => Number(y.id) === qId))
+        .find((y) => y && Number(y.id) !== taskId && y.state !== 'run' && y.state !== 'done');
+      if (next) {
+        const x = await api('work/Task/DoingTask', { task_id: Number(next.id) });
+        if (String(x) !== '1') {
+          throw new Error('CDS không xác nhận chạy task tiếp theo ' + (typeof x === 'string' ? x : ''));
+        }
+        nextMsg = `\n▶ Tự chạy task tiếp theo: ${next.code} – ${next.name}`;
+      }
+    }
+
+    await chrome.storage.local.set(storagePatch);
+
+    let bscLine = '';
+    if (settings.bscNotifyOnDone !== false) {
+      try {
+        const stats = await loadMonthlyStatsLocal('', nowMs);
+        const bscPart =
+          stats.bsc.score !== null && stats.bsc.score !== undefined
+            ? ` · BSC: ${stats.bsc.score.toFixed(4)} (${stats.bsc.pct.toFixed(1)}%)`
+            : '';
+        bscLine = `\n📊 Tháng ${stats.month}: ${stats.hours.actual.toFixed(2)}/${stats.hours.standard}h (${stats.hours.pctStandard.toFixed(1)}%)${bscPart}`;
+      } catch {
+        // Non-fatal.
+      }
+    }
+
+    await telegram(`✅ Đã báo hoàn thành task\n${taskLine(t, t.used, t.planned)}${nextMsg}${bscLine}`, settings);
+    return { ok: true, id: taskId, code: t.code, nextMsg };
+  } catch (e) {
+    await telegram('❌ Lỗi đóng task ' + taskId + ': ' + e.message);
     return { ok: false, error: e.message };
   }
 }
@@ -505,7 +795,20 @@ async function checkTasks(forceReadOnly = false) {
 
             stateMap.set(taskId, 'done');
             hasRunning = Boolean(nextMsg) || [...stateMap.values()].some((stVal) => stVal === 'run');
-            await telegram(`✅ Đã báo hoàn thành task\n${taskLine(t, used, planned)}${nextMsg}`, settings);
+            let bscLine = '';
+            if (settings.bscNotifyOnDone !== false) {
+              try {
+                const stats = await loadMonthlyStatsLocal('', nowMs);
+                const bscPart =
+                  stats.bsc.score !== null && stats.bsc.score !== undefined
+                    ? ` · BSC: ${stats.bsc.score.toFixed(4)} (${stats.bsc.pct.toFixed(1)}%)`
+                    : '';
+                bscLine = `\n📊 Tháng ${stats.month}: ${stats.hours.actual.toFixed(2)}/${stats.hours.standard}h (${stats.hours.pctStandard.toFixed(1)}%)${bscPart}`;
+              } catch {
+                // Non-fatal.
+              }
+            }
+            await telegram(`✅ Đã báo hoàn thành task\n${taskLine(t, used, planned)}${nextMsg}${bscLine}`, settings);
           } finally {
             inFlightDone.delete(taskId);
           }
@@ -556,7 +859,19 @@ async function checkTasks(forceReadOnly = false) {
       }
     }
 
-    const storagePatch = { notified, doneLocks, pausedLocks };
+    let maxRunningPct = 0;
+    for (const item of out) {
+      if (item.running && item.planned > 0 && item.pct > maxRunningPct) {
+        maxRunningPct = item.pct;
+      }
+    }
+    const storagePatch = {
+      notified,
+      doneLocks,
+      pausedLocks,
+      lastLocalCheckAt: nowMs,
+      lastMaxRunningPct: Math.round(maxRunningPct * 10) / 10,
+    };
     if (knownDirty) {
       storagePatch.knownTasks = knownTasks.slice(-MAX_KNOWN_TASKS);
     }
@@ -648,9 +963,39 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
       send(await checkTasks(Boolean(m.readOnly)));
     } else if (m.type === 'TOGGLE_TASK') {
       send(await toggleTask(m.id));
+    } else if (m.type === 'DONE_TASK') {
+      send(await doneTaskManual(m.id));
     } else if (m.type === 'CLEAR_LOCKS') {
       await chrome.storage.local.set({ doneLocks: {}, pausedLocks: {} });
       send({ ok: true });
+    } else if (m.type === 'GET_MONTHLY_STATS') {
+      try {
+        const stats = await loadMonthlyStatsLocal(m.month || '');
+        send({ ok: true, ...stats });
+      } catch (e) {
+        send({ ok: false, error: e.message });
+      }
+    } else if (m.type === 'SEND_BSC_TELEGRAM') {
+      try {
+        const { settings = {} } = await chrome.storage.local.get('settings');
+        if (!settings.tgToken || !settings.tgChat) {
+          throw new Error('Chưa nhập Bot token / Chat ID trong Cấu hình');
+        }
+        const stats = await loadMonthlyStatsLocal(m.month || '');
+        const r = await fetch(`https://api.telegram.org/bot${settings.tgToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: settings.tgChat, text: formatBscTelegramMessage(stats) }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) {
+          throw new Error(j.description || 'HTTP ' + r.status);
+        }
+        send({ ok: true, sent: true, stats });
+      } catch (e) {
+        send({ ok: false, error: e.message });
+      }
     } else {
       send({ ok: false, error: 'Lệnh không hợp lệ' });
     }
