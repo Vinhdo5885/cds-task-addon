@@ -14,6 +14,7 @@ import {
   BSC_THEORETICAL_MAX,
   endDateReached,
   extractForm,
+  extractTokenString,
   verifySecret,
   getLatestRunningStartMs,
   loadMonthlyStats,
@@ -124,6 +125,31 @@ describe('Security & CAS form parsing', () => {
     assert.equal(form.fields.lt, '');
     assert.equal(form.fields.execution, longExec);
     assert.equal(form.fields._eventId, 'submit');
+
+    const commentedHtml = `
+      <form id="fm1" action="/cas/login" method="post">
+        <input type="text" name="username" value="">
+        <input type="password" name="password" value="">
+        <input type="hidden" name="lt" value="LT-123">
+        <input type="hidden" name="execution" value="EX-123">
+        <input type="hidden" name="_eventId" value="submit">
+        <!-- <input class="btn-reset" name="reset" value="CLEAR" type="reset" /> -->
+        <!-- <input name="rememberMe" value="true" type="checkbox" checked /> -->
+      </form>
+    `;
+    const cleanForm = extractForm(commentedHtml, 'username');
+    assert.equal('reset' in cleanForm.fields, false);
+    assert.equal('rememberMe' in cleanForm.fields, false);
+    assert.equal(cleanForm.fields.lt, 'LT-123');
+    assert.equal(cleanForm.fields.execution, 'EX-123');
+  });
+
+  it('extractTokenString extracts nested access_token and rejects object placeholders', () => {
+    assert.equal(extractTokenString({ token: { access_token: 'jwt-1' } }), 'jwt-1');
+    assert.equal(extractTokenString({ token: 'jwt-2' }), 'jwt-2');
+    assert.equal(extractTokenString({ access_token: 'jwt-3' }), 'jwt-3');
+    assert.equal(extractTokenString({ token: {} }), '');
+    assert.equal(extractTokenString({ token: '[object Object]' }), '');
   });
 
   it('verifySecret rejects empty, undefined, and mismatched keys', async () => {
@@ -471,7 +497,10 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
         assert.match(u, /service_url=https%3A%2F%2Fcds\.hcmict\.io$/);
         return jsonResp({
           success: true,
-          data: { token: 'cds-new-token', user: { user_id: 4242, username: 'demo' } },
+          data: {
+            token: { access_token: 'cds-new-token', expires_in: 86400 },
+            user: { user_id: 4242, username: 'demo' },
+          },
         });
       }
       throw new Error('Unexpected URL: ' + u);
@@ -560,6 +589,47 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
     });
     assert.equal(rCool.skipped, true);
     assert.equal(rCool.reason, 'cooldown');
+  });
+
+  it('startLogin surfaces exact CAS error text and HTTP status when OTP form is missing', async () => {
+    const store = createMemoryStateStore({
+      config: JSON.stringify({
+        settings: { quietHours: false },
+        credentials: { username: 'demo@vnpt.vn', password: 'pw', telegramToken: 'b', telegramChatId: '1' },
+      }),
+    });
+    let sentBody = '';
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('redirect-sso')) {
+        return jsonResp({ success: true, data: 'https://id.vnpt.com.vn/cas/login?service=https%3A%2F%2Fcds.hcmict.io' });
+      }
+      if (u.includes('id.vnpt.com.vn/cas/login')) {
+        if ((init.method || 'GET') === 'GET') {
+          return htmlResp(
+            '<form id="fm1" action="/cas/login?service=https%3A%2F%2Fcds.hcmict.io" method="post">' +
+              '<input name="username"><input name="password">' +
+              '<input type="hidden" name="lt" value="LT-1"><input type="hidden" name="execution" value="EX-1">' +
+              '<input type="hidden" name="_eventId" value="submit">' +
+              '<!-- <input name="reset" value="CLEAR" type="reset" /> -->' +
+            '</form>'
+          );
+        }
+        sentBody = String(init.body || '');
+        return htmlResp(
+          '<div id="cookiesDisabled" class="errors"><span>Your browser does not accept cookies.</span></div>' +
+          '<div id="msg" class="errors">Đăng nhập không thành công, kiểm tra tên đăng nhập/mật khẩu !</div>',
+          200
+        );
+      }
+      throw new Error('Unexpected URL: ' + u);
+    };
+    const cfg = JSON.parse(await store.get('config'));
+    await assert.rejects(
+      () => startLogin({}, store, cfg, { force: true }),
+      /HTTP 200.*Đăng nhập không thành công/
+    );
+    assert.equal(sentBody.includes('reset='), false);
   });
 
   it('check retries 429, alerts 80%, dedups comment, completes task, and runs autoNext', async () => {
