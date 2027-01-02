@@ -581,6 +581,26 @@ async function casFollow(url, state, init = {}) {
   throw new Error('CAS redirect quá nhiều lần');
 }
 
+export function extractTokenString(data) {
+  const candidates = [
+    data?.token?.access_token,
+    data?.token?.accessToken,
+    data?.token?.token,
+    typeof data?.token === 'string' ? data.token : '',
+    data?.access_token,
+    data?.accessToken,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string') {
+      const trimmed = c.trim();
+      if (trimmed && trimmed !== '[object Object]') {
+        return trimmed;
+      }
+    }
+  }
+  return '';
+}
+
 function resolveActionUrl(action, fallbackUrl) {
   if (!action) return fallbackUrl;
   try {
@@ -672,10 +692,10 @@ export async function startLogin(env, store, cfg = {}, options = {}) {
       );
       const lj = await lr.json();
       const data = typeof lj.data === 'string' ? JSON.parse(lj.data) : lj.data;
-      const token = data?.token || data?.accessToken;
+      const token = extractTokenString(data);
       const userId = data?.user?.user_id || data?.user?.usid || data?.userId || data?.usid;
       if (lj.success && token) {
-        await store.put('cdsToken', String(token));
+        await store.put('cdsToken', token);
         if (userId) await store.put('cdsUserId', String(userId));
         await store.delete('loginState');
         await store.delete('loginCooldown');
@@ -798,14 +818,14 @@ export async function completeLogin(env, store, cfg = {}, otp) {
   );
   const lj = await lr.json();
   const data = typeof lj.data === 'string' ? JSON.parse(lj.data) : lj.data;
-  const token = data?.token || data?.accessToken;
+  const token = extractTokenString(data);
   const userId = data?.user?.user_id || data?.user?.usid || data?.userId || data?.usid;
 
   if (!lj.success || !token) {
     throw new Error(lj.message || 'CDS không trả token sau login-sso');
   }
 
-  await store.put('cdsToken', String(token));
+  await store.put('cdsToken', token);
   if (userId) {
     await store.put('cdsUserId', String(userId));
   }
@@ -1737,8 +1757,12 @@ function mergeConfig(oldCfg, incoming) {
 
   for (const field of ['username', 'password', 'userId', 'apiKey', 'telegramToken', 'telegramChatId']) {
     const val = nextCreds[field];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      mergedCreds[field] = val.trim();
+    if (typeof val === 'string') {
+      if (field === 'password') {
+        if (val.length > 0) mergedCreds[field] = val;
+      } else if (val.trim().length > 0) {
+        mergedCreds[field] = val.trim();
+      }
     } else if (typeof val === 'number') {
       mergedCreds[field] = String(val);
     }

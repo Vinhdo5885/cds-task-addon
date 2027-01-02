@@ -14,6 +14,7 @@ import {
   BSC_THEORETICAL_MAX,
   endDateReached,
   extractForm,
+  extractTokenString,
   verifySecret,
   getLatestRunningStartMs,
   loadMonthlyStats,
@@ -141,6 +142,14 @@ describe('Security & CAS form parsing', () => {
     assert.equal('rememberMe' in cleanForm.fields, false);
     assert.equal(cleanForm.fields.lt, 'LT-123');
     assert.equal(cleanForm.fields.execution, 'EX-123');
+  });
+
+  it('extractTokenString extracts nested access_token and rejects object placeholders', () => {
+    assert.equal(extractTokenString({ token: { access_token: 'jwt-1' } }), 'jwt-1');
+    assert.equal(extractTokenString({ token: 'jwt-2' }), 'jwt-2');
+    assert.equal(extractTokenString({ access_token: 'jwt-3' }), 'jwt-3');
+    assert.equal(extractTokenString({ token: {} }), '');
+    assert.equal(extractTokenString({ token: '[object Object]' }), '');
   });
 
   it('verifySecret rejects empty, undefined, and mismatched keys', async () => {
@@ -488,7 +497,10 @@ describe('Vercel Server HTTP endpoints & scheduled logic', () => {
         assert.match(u, /service_url=https%3A%2F%2Fcds\.hcmict\.io$/);
         return jsonResp({
           success: true,
-          data: { token: 'cds-new-token', user: { user_id: 4242, username: 'demo' } },
+          data: {
+            token: { access_token: 'cds-new-token', expires_in: 86400 },
+            user: { user_id: 4242, username: 'demo' },
+          },
         });
       }
       throw new Error('Unexpected URL: ' + u);
