@@ -313,7 +313,7 @@ function parseTagAttr(tag, attrName) {
 }
 
 export function extractForm(html, requiredField) {
-  const text = String(html || '');
+  const text = String(html || '').replace(/<!--[\s\S]*?-->/g, '');
   const forms = [...text.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)];
   const fieldRe = new RegExp(`\\bname\\s*=\\s*["']?${requiredField}["'\\s>/]`, 'i');
 
@@ -514,12 +514,41 @@ function cookieHeader(jar) {
     .join('; ');
 }
 
+function extractCasError(html) {
+  const clean = String(html || '').replace(/<!--[\s\S]*?-->/g, '');
+  const blocks = [
+    ...clean.matchAll(/<div\b[^>]*(?:id=["']msg["']|class=["'][^"']*(?:errors?|alert)[^"']*["'])[^>]*>([\s\S]*?)<\/div>/gi),
+  ];
+  for (const b of blocks) {
+    const text = decodeHtmlEntities(
+      String(b[1] || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+    if (text && !/browser does not accept cookies/i.test(text)) {
+      return text.slice(0, 180);
+    }
+  }
+  return '';
+}
+
+function casHeaders(extra = {}) {
+  return {
+    'User-Agent':
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+    ...extra,
+  };
+}
+
 async function casFollow(url, state, init = {}) {
   let currentUrl = url;
   let currentInit = { ...init };
 
   for (let hop = 0; hop < 6; hop += 1) {
-    const headers = { ...(currentInit.headers || {}) };
+    const headers = casHeaders(currentInit.headers || {});
     const cookieStr = cookieHeader(state.cookies);
     if (cookieStr) headers.Cookie = cookieStr;
 
@@ -618,16 +647,64 @@ export async function startLogin(env, store, cfg = {}, options = {}) {
 
   const postStep = await casFollow(loginPostUrl, state, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: `https://${CAS_HOST}`,
+      Referer: getStep.finalUrl,
+    },
     body: form.toString(),
   });
+
+  if (postStep.ticketLocation) {
+    const back = new URL(postStep.ticketLocation, postStep.finalUrl);
+    const directTicket = back.searchParams.get('ticket');
+    if (directTicket) {
+      const loginHeaders = { 'Content-Type': 'application/json' };
+      if (creds.apiKey) loginHeaders['x-api-key'] = creds.apiKey;
+      const lr = await fetch(
+        `${API}auth/authSSO/login-sso?ticket=${encodeURIComponent(directTicket)}&service_url=${encodeURIComponent(SERVICE_URL)}`,
+        {
+          method: 'POST',
+          headers: loginHeaders,
+          body: '{}',
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        }
+      );
+      const lj = await lr.json();
+      const data = typeof lj.data === 'string' ? JSON.parse(lj.data) : lj.data;
+      const token = data?.token || data?.accessToken;
+      const userId = data?.user?.user_id || data?.user?.usid || data?.userId || data?.usid;
+      if (lj.success && token) {
+        await store.put('cdsToken', String(token));
+        if (userId) await store.put('cdsUserId', String(userId));
+        await store.delete('loginState');
+        await store.delete('loginCooldown');
+        await store.delete('lastErrorAlert');
+        await tg(creds, '✅ Đăng nhập CDS lại thành công (không cần OTP), Vercel tiếp tục theo dõi task.');
+        logInfo('cas login completed without otp', { hasUserId: Boolean(userId) });
+        return { ok: true, userId: userId ? String(userId) : '' };
+      }
+    }
+  }
+
   const otpHtml = await postStep.response.text();
 
   if (!/validate_pass_otp/i.test(otpHtml)) {
+    const casErr = extractCasError(otpHtml);
+    const status = postStep.response.status;
     await store.put('loginCooldown', JSON.stringify({ at: nowMs, reason: 'no_otp_form' }), {
       expirationTtl: 6 * 3600,
     });
-    throw new Error('CAS chưa hiện form OTP — kiểm tra Email đăng nhập VNPT và mật khẩu');
+    logError('cas no otp form', {
+      status,
+      finalUrl: postStep.finalUrl,
+      casError: casErr || null,
+      hasCaptcha: /captcha|recaptcha|turnstile/i.test(otpHtml),
+    });
+    const detail = casErr
+      ? `CAS báo (HTTP ${status}): ${casErr}`
+      : `HTTP ${status}, độ dài ${otpHtml.length}`;
+    throw new Error(`CAS chưa hiện form OTP — ${detail}`);
   }
 
   const otpForm = extractForm(otpHtml, 'validate_pass_otp');
@@ -670,7 +747,11 @@ export async function completeLogin(env, store, cfg = {}, otp) {
   const postUrl = state.actionUrl || state.casUrl;
   const step = await casFollow(postUrl, state, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: `https://${CAS_HOST}`,
+      Referer: state.casUrl,
+    },
     body: form.toString(),
   });
 
